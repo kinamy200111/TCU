@@ -44,6 +44,7 @@ local CFG = {
         "Giant Camcorder",
         "Giant Amplifier",
         "Giant Watch",
+        "Camcorder Woman",
     },
     PlayableSelection = "Auto (priority)",
     WaitForTop       = true,    -- ждать топ-персонажа, а не трансформироваться в слабого
@@ -59,6 +60,7 @@ local CFG = {
     GunFarm      = true,
     Abilities    = true,
     Click        = true,
+    AutoEventQTE = true,
     Orbit        = true,
     AdaptiveOrbit = true,       -- радиус/высота под размер цели
     EnemyOrbitRadius = 120,     -- базовый радиус для ручного Enemy orbit
@@ -76,6 +78,12 @@ local CFG = {
     UniverseLevelTarget = 3,
     AutoShopPurchase = false,
     ShopItem = "None",
+    AutoLobbyPurchase = false,
+    LobbyPurchaseType = "None",
+    LobbyPurchaseCategory = "None",
+    LobbyPurchaseItem = "None",
+    AutoLobbyPartnerEquip = false,
+    LobbyPartnerSelection = "None",
 
     -- бой
     OrbitSpeed    = 0.55,       -- угловая скорость орбиты, рад/с
@@ -184,9 +192,12 @@ local function destroyDuplicateHubGuis()
     local playerGui = LP:FindFirstChildOfClass("PlayerGui")
     if playerGui then containers[#containers + 1] = playerGui end
     for _, container in ipairs(containers) do
-        for _, child in ipairs(container:GetChildren()) do
-            if child.Name == "TCU_AutoGui" then
-                pcall(function() child:Destroy() end)
+        local okChildren, children = pcall(function() return container:GetChildren() end)
+        if okChildren and type(children) == "table" then
+            for _, child in ipairs(children) do
+                if child.Name == "TCU_AutoGui" then
+                    pcall(function() child:Destroy() end)
+                end
             end
         end
     end
@@ -204,13 +215,14 @@ local gunHeldTool = nil
 local cleanupDone = false
 local restoreOrbitNoclip
 local state = {
-    paused = false,
+    paused = true,
     phase = "?",
     movement = "idle",
     targetName = "-",
     playable = "-",
     enemyDist = 0,
-    note = "",
+    protocolStatus = "idle",
+    note = "Automation paused by default; click Resume automation to start",
 }
 local function cleanupHub(reason)
     if cleanupDone then return end
@@ -313,7 +325,27 @@ end
 local function hasProtocol()
     if LP.Backpack:FindFirstChild("Playable Protocol") then return true end
     local ch = LP.Character
-    return ch ~= nil and ch:FindFirstChild("Playable Protocol") ~= nil
+    if not ch then return false end
+    if ch:FindFirstChild("Playable Protocol") then return true end
+    -- A confirmed active playable morph means its Protocol has already been used this match.
+    local morphName = ch:GetAttribute("MorphName")
+    if type(morphName) == "string" and morphName ~= "" then
+        local remotes = ReplicatedStorage:FindFirstChild("CharacterRemotes")
+        if remotes and remotes:FindFirstChild(morphName) then return true end
+    end
+    return false
+end
+
+state.protocolPurchaseRecorded = function()
+    local ch = LP.Character
+    if not ch then return false end
+    local purchases = ch:FindFirstChild("Purchases")
+    local count = purchases and purchases:FindFirstChild("Playable Protocol")
+    if count then
+        local ok, value = pcall(function() return tonumber(count.Value) end)
+        if ok and value and value > 0 then return true end
+    end
+    return false
 end
 
 local function isDeployed(ch)
@@ -328,16 +360,34 @@ local reqCache = nil
 local function requirements()
     if reqCache then return reqCache end
     local mod = ReplicatedStorage:FindFirstChild("PlayableRequirement")
-    if not mod then return nil end
+    if not mod then
+        state.requirementsFailure = "ReplicatedStorage.PlayableRequirement ModuleScript missing"
+        return nil
+    end
     local ok, data = pcall(require, mod)
-    if not ok or type(data) ~= "table" then return nil end
+    if not ok then
+        state.requirementsFailure = "PlayableRequirement require failed: " .. tostring(data)
+        return nil
+    end
+    if type(data) ~= "table" then
+        state.requirementsFailure = "PlayableRequirement returned " .. typeof(data) .. ", expected table"
+        return nil
+    end
     reqCache = data
+    state.requirementsFailure = nil
     return data
 end
 
 local function reqOf(name)
     local data = requirements()
-    return data and data[name]
+    if not data then return nil end
+    local entry = data[name]
+    if type(entry) ~= "table" then
+        state.requirementsFailure = "PlayableRequirement has no table entry for " .. tostring(name)
+        return nil
+    end
+    state.requirementsFailure = nil
+    return entry
 end
 
 local function owned(name)
@@ -360,7 +410,7 @@ end
 
 local function techCheck(name)
     local r = reqOf(name)
-    if type(r) ~= "table" then return false, "requirements unavailable" end
+    if type(r) ~= "table" then return false, state.requirementsFailure or "requirements unavailable" end
     if type(r.Tech) ~= "table" then return true end
     for key, target in pairs(r.Tech) do
         local stat = key:gsub("Level$", "")
@@ -384,7 +434,7 @@ end
 
 local function requirementCosts(name)
     local r = reqOf(name)
-    if type(r) ~= "table" then return nil, nil, "requirements unavailable" end
+    if type(r) ~= "table" then return nil, nil, state.requirementsFailure or "requirements unavailable" end
     if type(r.leaderstats) ~= "table" then return nil, nil, "leaderstats requirements missing" end
     local up = tonumber(r.leaderstats.UniversePiece)
     local resources = tonumber(r.leaderstats.Resources)
@@ -426,7 +476,8 @@ local function modeOk()
     local m = activeMode()
     if m == nil then return false end
     if CFG.ForbiddenModes[m] then return false end
-    return m == CFG.Mode
+    -- CFG.Mode задаёт цель голосования; после старта следуем фактически выбранному режиму.
+    return true
 end
 
 -- текущий активный playable (nil = обычный персонаж).
@@ -437,7 +488,13 @@ local lastTransformName = nil
 local function currentPlayable()
     local ch = LP.Character
     local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-    if not ch or not hum or hum.MaxHealth < 1000 then return nil end
+    if not ch or not hum then return nil end
+    local morphName = ch:GetAttribute("MorphName")
+    if type(morphName) == "string" and morphName ~= "" then
+        local remotes = ReplicatedStorage:FindFirstChild("CharacterRemotes")
+        if remotes and remotes:FindFirstChild(morphName) then return morphName end
+    end
+    if hum.MaxHealth < 1000 then return nil end
     local pd = LP:FindFirstChild("PlayableData")
     if pd then
         for _, v in ipairs(pd:GetChildren()) do
@@ -583,7 +640,7 @@ local function afkAnswerDelayed(correctIndex)
         if afkBusy then return end
         afkBusy = true
         task.wait(math.random(8, 18) / 10)
-        if alive() and CFG.AFK then
+        if running() and CFG.AFK then
             local done = false
             for _ = 1, 16 do
                 if afkClickCorrect(correctIndex) then done = true break end
@@ -613,7 +670,7 @@ CONNS[#CONNS + 1] = LP.PlayerGui.ChildAdded:Connect(function(child)
         task.wait(0.5)
         if not alive() or not CFG.AFK then return end
         if child.Parent == nil then return end -- уже закрыто штатно
-        if afkBusy then return end -- OnClientEvent-обработчик уже занимается этим окном
+        if not running() or afkBusy then return end -- пауза или уже отвечает основной handler
         afkBusy = true
         afkClickCorrect(nil)
         afkBusy = false
@@ -961,36 +1018,98 @@ local function equipPlayable(name)
     return false
 end
 
-local function protocolFundingReady(name)
-    local needUp, _, costError = requirementCosts(name)
-    if needUp == nil then return false, costError or "playable UP requirement unavailable" end
+local protocolCatalogCache = nil
+
+local function protocolCatalogItem()
+    if protocolCatalogCache then return protocolCatalogCache end
+    local module = ReplicatedStorage:FindFirstChild("ShopModule")
+    if not module then return nil, "ShopModule missing; Protocol requirements unavailable" end
+    local ok, catalog = pcall(require, module)
+    if not ok or type(catalog) ~= "table" then
+        return nil, "ShopModule could not be read; Protocol requirements unavailable"
+    end
+    local playerItems = catalog.Player
+    local item = type(playerItems) == "table" and playerItems["Playable Protocol"] or nil
+    if type(item) ~= "table" then return nil, "Playable Protocol catalog entry missing" end
+    protocolCatalogCache = item
+    return item
+end
+
+local function protocolShopStat(name)
+    for _, rootName in ipairs({ "leaderstats", "Data", "Stats", "Analysis", "PlayerStats" }) do
+        local root = LP:FindFirstChild(rootName)
+        local valueObject = root and root:FindFirstChild(name)
+        local ok, value = pcall(function() return valueObject and tonumber(valueObject.Value) end)
+        if ok and value ~= nil then return value end
+        -- Live builds may nest Analysis levels under leaderstats.Analysis.
+        local analysis = root and root:FindFirstChild("Analysis")
+        valueObject = analysis and analysis:FindFirstChild(name)
+        ok, value = pcall(function() return valueObject and tonumber(valueObject.Value) end)
+        if ok and value ~= nil then return value end
+    end
+    return nil
+end
+
+local function protocolFundingReady()
+    local item, itemError = protocolCatalogItem()
+    if not item then return false, itemError end
+    local needUp = tonumber(item.UniversePiece)
+    local needResources = tonumber(item.Resources)
+    if needUp == nil or needResources == nil then
+        return false, "Playable Protocol cost data missing in ShopModule"
+    end
     local up = leaderVal("UniversePiece")
-    if up == nil then return false, "leaderstat UniversePiece missing" end
-    local protocolReserve = hasProtocol() and 0 or 50
-    local threshold = needUp + protocolReserve
-    if up < threshold then
-        return false, string.format("farm UP %d/%d (playable %d + protocol %d)", up, threshold, needUp, protocolReserve)
+    local resources = leaderVal("Resources")
+    if up == nil or resources == nil then return false, "Protocol currency leaderstats missing" end
+    if up < needUp or resources < needResources then
+        return false, string.format("Protocol needs Resources %d/%d, UP %d/%d", resources, needResources, up, needUp)
+    end
+    if type(item.Analysis) == "table" then
+        for statName, required in pairs(item.Analysis) do
+            required = tonumber(required)
+            if required == nil or required < 0 then
+                return false, "invalid Protocol Analysis requirement: " .. tostring(statName)
+            end
+            if required > 0 then
+                local current = protocolShopStat(statName)
+                if current == nil then return false, "Protocol Analysis stat unavailable: " .. tostring(statName) end
+                if current < required then
+                    return false, string.format("Protocol needs Analysis %s %d/%d", statName, current, required)
+                end
+            end
+        end
     end
     return true
 end
 
-local function buyProtocol(name)
+local function buyProtocol()
     if not CFG.BuyProtocol or boughtThisMatch or hasProtocol() then return false end
-    if type(name) ~= "string" or name == "" then return false end
-    local enough, reason = protocolFundingReady(name)
-    if not enough then state.note = reason; return false end
-    if not shopActive() then
-        state.note = "UP reserve ready; waiting for shop to buy Playable Protocol"
+    if state.protocolPurchaseRecorded() then
+        state.note = "Playable Protocol purchase recorded; waiting for Tool in Backpack"
         return false
     end
-    local res = safeInvoke(ReplicatedStorage:FindFirstChild("PurchaseItem"), "Player", "Playable Protocol")
+    local enough, reason = protocolFundingReady()
+    if not enough then state.note = reason; return false end
+    if not shopActive() then
+        state.note = "Protocol requirements met; waiting for ShopActive"
+        return false
+    end
+    local remote = ReplicatedStorage:FindFirstChild("PurchaseItem")
+    if not remote then state.note = "PurchaseItem RemoteFunction missing"; return false end
+    local ok, res = pcall(function() return remote:InvokeServer("Player", "Playable Protocol") end)
+    if not ok then
+        state.note = "Playable Protocol invoke error: " .. tostring(res)
+        log("Playable Protocol invoke error:", res)
+        return false
+    end
     if res then
         boughtThisMatch = true
-        state.note = "Playable Protocol purchase accepted; transformation still requires all listed requirements"
+        state.note = hasProtocol() and "Playable Protocol purchased; Tool is ready"
+            or "Playable Protocol purchase accepted; waiting for Tool in Backpack"
         log("Playable Protocol purchase accepted")
         return true
     end
-    state.note = "Playable Protocol purchase was not accepted; retry after next shop refresh"
+    state.note = res == false and "PurchaseItem returned false for Playable Protocol" or "PurchaseItem returned nil for Playable Protocol"
     return false
 end
 
@@ -998,6 +1117,8 @@ local function topOwned()
     for _, name in ipairs(CFG.Priority) do
         if owned(name) then return name end
     end
+    -- Keep the first explicitly requested test playable reachable even from an older saved Priority list.
+    if owned("Camcorder Woman") then return "Camcorder Woman" end
     return nil
 end
 
@@ -1034,21 +1155,25 @@ local function playableUPFundingNeeded(name)
     local up = leaderVal("UniversePiece")
     if needUp == nil then
         state.note = costError or "playable UP requirement unavailable; farming remains fail-closed"
-        return CFG.BuyProtocol and not hasProtocol()
+        return CFG.BuyProtocol and not hasProtocol() and not state.protocolPurchaseRecorded()
     end
     if up == nil then
         state.note = "leaderstat UniversePiece missing; playable funding cannot be checked"
         return true
     end
-    local reserve = (CFG.BuyProtocol and not hasProtocol()) and 50 or 0
+    local reserve = (CFG.BuyProtocol and not hasProtocol() and not state.protocolPurchaseRecorded()) and 50 or 0
     return up < needUp + reserve
 end
 
 local function prepStep()
     spawnPartner()
+    -- Historical v0.14 bought the 50-UP Protocol independently of playable selection.
+    if CFG.BuyProtocol and not hasProtocol() then buyProtocol() end
     local target = selectedPlayableTarget()
     if target and CFG.BuyProtocol and not hasProtocol() then
-        buyProtocol(target)
+        if state.protocolPurchaseRecorded() then
+            state.note = "Playable Protocol purchased; waiting for Tool in Backpack"
+        end
         return -- do not equip/transform until the reserved protocol has been bought
     end
     if target and CFG.AutoEquip and equippedName ~= target then
@@ -1070,16 +1195,27 @@ CONNS[#CONNS + 1] = Events.TransformFailed.OnClientEvent:Connect(function(reason
     local r = tostring(reason)
     if r:lower():find("already") then
         transformPending = true -- катсцена ещё идёт — не ошибка
+        state.protocolStatus = "server reports transform already in progress"
         return
     end
     transformPending = false
+    state.protocolStatus = "server rejected transform: " .. r
+    state.note = state.protocolStatus
     log("transform failed:", r)
 end)
 
 local function canTransform(name)
     local needUp, needResources, costError = requirementCosts(name)
-    if needUp == nil then return false, costError end
-    if not hasProtocol() then return false, "no protocol" end
+    local missingEntry = "PlayableRequirement has no table entry for " .. tostring(name)
+    local serverValidateUnknownEntry = needUp == nil and costError == missingEntry
+    if needUp == nil and not serverValidateUnknownEntry then return false, costError end
+    if not hasProtocol() then
+        if state.protocolPurchaseRecorded() then return false, "Protocol purchased; waiting for Tool in Backpack" end
+        return false, "no protocol"
+    end
+    if serverValidateUnknownEntry then
+        return true, "local requirements entry missing; attempting normal Protocol activation for server validation"
+    end
     local up = leaderVal("UniversePiece")
     local resources = leaderVal("Resources")
     if up == nil then return false, "leaderstat UniversePiece missing" end
@@ -1091,21 +1227,77 @@ local function canTransform(name)
     return true
 end
 
+state.useProtocolTool = function()
+    local ch = LP.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not ch or not hum or hum.Health <= 0 then return false, "character or Humanoid unavailable" end
+
+    local tool = ch:FindFirstChild("Playable Protocol")
+    if not tool then
+        local backpack = LP:FindFirstChildOfClass("Backpack")
+        tool = backpack and backpack:FindFirstChild("Playable Protocol")
+    end
+    if not tool or not tool:IsA("Tool") then return false, "Playable Protocol Tool missing" end
+
+    if tool.Parent ~= ch then
+        local equipped, equipError = pcall(function() hum:EquipTool(tool) end)
+        if not equipped then return false, "Humanoid:EquipTool failed: " .. tostring(equipError) end
+        local deadline = os.clock() + 1
+        while tool.Parent ~= ch and os.clock() < deadline do task.wait(0.05) end
+    end
+    if tool.Parent ~= ch then return false, "Playable Protocol did not enter Character after equip" end
+
+    -- Tool has RequiresHandle=false in the live snapshot; Activate is the Tool's LMB action.
+    local activated, activateError = pcall(function() tool:Activate() end)
+    if not activated then return false, "Protocol left-click activation failed: " .. tostring(activateError) end
+    task.delay(0.12, function()
+        pcall(function() tool:Deactivate() end)
+    end)
+    return true
+end
+
 local function tryTransform(name)
-    if not name then return end
-    if currentPlayable() then return end
-    if transformPending then return end
+    if not name then
+        state.protocolStatus = "no playable target"
+        return
+    end
+    local activePlayable = currentPlayable()
+    if activePlayable then
+        state.protocolStatus = "active: " .. activePlayable
+        if lastTransformName then
+            state.note = "Playable active: " .. activePlayable
+            log("transformed ->", activePlayable)
+            lastTransformName = nil
+        end
+        transformPending = false
+        return
+    end
+    if transformPending then
+        if os.clock() - lastTransform < 30 then
+            state.protocolStatus = "waiting for morph: " .. name
+            return
+        end
+        transformPending = false
+        state.protocolStatus = "morph timeout; retrying"
+        state.note = "Protocol click sent; playable morph not observed, retrying"
+        log("transform timed out; morph not observed")
+    end
     if os.clock() - lastTransform < 20 then return end
     if not modeOk() then
-        if lastWhy ~= "mode" then
-            lastWhy = "mode"
-            log("skip transform: mode =", tostring(activeMode()))
+        local modeName = activeMode()
+        local reason = modeName and ("active mode blocked: " .. modeName) or "waiting for active mode"
+        state.protocolStatus = reason
+        state.note = reason
+        if lastWhy ~= reason then
+            lastWhy = reason
+            log("skip transform:", reason)
         end
         return
     end
 
     local ok, why = canTransform(name)
     if not ok then
+        state.protocolStatus = "waiting: " .. why
         if why ~= lastWhy then
             lastWhy = why
             state.note = "need " .. name .. ": " .. why
@@ -1113,17 +1305,33 @@ local function tryTransform(name)
         end
         return
     end
+    local serverValidationNote = why
 
     if CFG.AutoEquip and equippedName ~= name then
-        equipPlayable(name)
+        if not equipPlayable(name) then
+            state.protocolStatus = "failed to equip playable: " .. name
+            state.note = "failed to equip playable: " .. name
+            return
+        end
         task.wait(0.8) -- даём серверу применить Tech этого персонажа
     end
 
+    if releaseGun then releaseGun() end
     lastTransform = os.clock()
+    local used, useReason = state.useProtocolTool()
+    if not used then
+        transformPending = false
+        lastTransformName = nil
+        state.protocolStatus = "use failed: " .. tostring(useReason)
+        state.note = "Protocol use failed: " .. tostring(useReason)
+        log("Protocol use failed:", useReason)
+        return
+    end
     transformPending = true
     lastTransformName = name
-    safeFire(Events:FindFirstChild("TransformWithCutsceneRequest"), name)
-    log("transform ->", name)
+    state.protocolStatus = (serverValidationNote and (serverValidationNote .. "; click sent, waiting for ") or "equipped and activated; waiting for ") .. name
+    state.note = "Protocol equipped; left-click activation requested for " .. name .. " (morph pending)"
+    log("Protocol left-click ->", name, serverValidationNote or "")
 end
 
 local function isAffordable(name)
@@ -1168,6 +1376,68 @@ end
 --============================== АБИЛКИ ========================================
 local abilityCache = { playable = nil, list = nil, at = 0 }
 local loggedAbilities = nil
+local loggedAbilityIssue = nil
+
+local function abilityStatus(message)
+    state.note = message
+    if loggedAbilityIssue ~= message then
+        loggedAbilityIssue = message
+        log(message)
+    end
+end
+
+-- Uses Roblox's documented VirtualInput API when the executor/runtime grants Input capability.
+-- Failure is returned to the caller; no key code or executor-specific signature is fabricated.
+state.getVirtualInput = function()
+    if state.virtualInput then return state.virtualInput end
+    local ok, input = pcall(function()
+        return game:GetService("UserInputService"):CreateVirtualInput()
+    end)
+    if not ok or not input then return nil, "CreateVirtualInput failed: " .. tostring(input) end
+    state.virtualInput = input
+    return input
+end
+
+state.sendAbilityKey = function(rawKey)
+    local keyName = tostring(rawKey or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local digits = { ["0"] = "Zero", ["1"] = "One", ["2"] = "Two", ["3"] = "Three", ["4"] = "Four", ["5"] = "Five", ["6"] = "Six", ["7"] = "Seven", ["8"] = "Eight", ["9"] = "Nine" }
+    if #keyName == 1 and keyName:match("%a") then keyName = keyName:upper() end
+    keyName = digits[keyName] or keyName
+    local enumOk, keyCode = pcall(function() return Enum.KeyCode[keyName] end)
+    if not enumOk or not keyCode then return false, "unrecognized Skillset PressKey: " .. keyName end
+    local inputService = game:GetService("UserInputService")
+    local focusOk, focused = pcall(function() return inputService:GetFocusedTextBox() end)
+    if focusOk and focused then return false, "TextBox has keyboard focus" end
+    local input, reason = state.getVirtualInput()
+    if not input then return false, reason end
+    local downOk, downError = pcall(function() input:SendKey(true, keyCode, false) end)
+    if not downOk then return false, "SendKey press failed: " .. tostring(downError) end
+    task.wait(0.05)
+    local upOk, upError = pcall(function() input:SendKey(false, keyCode, false) end)
+    if not upOk then
+        pcall(function() input:SendKey(false, keyCode, false) end)
+        return false, "SendKey release failed: " .. tostring(upError)
+    end
+    return true
+end
+
+state.sendQTEClick = function(position)
+    local input, reason = state.getVirtualInput()
+    if not input then return false, reason end
+    local downOk, downError = pcall(function()
+        input:SendMouseButton(position, Enum.UserInputType.MouseButton1, true, 0)
+    end)
+    if not downOk then return false, "QTE mouse press failed: " .. tostring(downError) end
+    task.wait(0.03)
+    local upOk, upError = pcall(function()
+        input:SendMouseButton(position, Enum.UserInputType.MouseButton1, false, 0)
+    end)
+    if not upOk then
+        pcall(function() input:SendMouseButton(position, Enum.UserInputType.MouseButton1, false, 0) end)
+        return false, "QTE mouse release failed: " .. tostring(upError)
+    end
+    return true
+end
 
 local function remoteFolder(playableName)
     local cr = ReplicatedStorage:FindFirstChild("CharacterRemotes")
@@ -1184,7 +1454,14 @@ local function readAbilities(playableName)
 
     local remotes = remoteFolder(playableName)
     local sk = LP.PlayerGui:FindFirstChild("Skillset")
-    if not remotes or not sk then return nil end
+    if not remotes then
+        abilityStatus("abilities unavailable: CharacterRemotes folder missing for " .. playableName)
+        return nil
+    end
+    if not sk then
+        abilityStatus("abilities unavailable: PlayerGui.Skillset missing")
+        return nil
+    end
 
     local list = {}
     for _, b in ipairs(sk:GetDescendants()) do
@@ -1193,8 +1470,19 @@ local function readAbilities(playableName)
                 local set = b:FindFirstChild("Settings")
                 local mouse = set and set:FindFirstChild("SendMousePosition")
                 local hold = set and set:FindFirstChild("Hold")
+                local keyLabel = b:FindFirstChild("PressKey")
+                local keyName
+                if keyLabel and (keyLabel:IsA("TextLabel") or keyLabel:IsA("TextButton")) then
+                    keyName = keyLabel.Text
+                elseif keyLabel and keyLabel:IsA("StringValue") then
+                    keyName = keyLabel.Value
+                end
+                if type(keyName) == "string" then
+                    keyName = keyName:gsub("^%s+", ""):gsub("%s+$", "")
+                end
                 list[#list + 1] = {
                     name  = b.Name,
+                    key   = keyName,
                     mouse = mouse ~= nil and mouse.Value == true,
                     hold  = hold ~= nil and hold.Value == true,
                     last  = 0,
@@ -1205,19 +1493,52 @@ local function readAbilities(playableName)
     table.sort(list, function(a, b) return a.name < b.name end)
 
     abilityCache = { playable = playableName, list = list, at = now }
+    if #list == 0 then
+        abilityStatus("no Skillset button names match CharacterRemotes for " .. playableName)
+    else
+        loggedAbilityIssue = nil
+    end
     if #list > 0 and loggedAbilities ~= playableName then
         loggedAbilities = playableName
         local names = {}
-        for _, a in ipairs(list) do names[#names + 1] = a.name .. (a.hold and "*" or "") end
+        for _, a in ipairs(list) do names[#names + 1] = a.name .. "[" .. tostring(a.key or "no-key") .. "]" .. (a.hold and "*" or "") end
         log("abilities:", table.concat(names, ", "))
     end
     return list
 end
 
-local function fireAbility(remote, ab, epos)
+local function fireAbility(remote, ab, epos, cooldown)
     if not remote or not ab or ab.hold then return false end
-    -- Hold=true сообщает режим UI, но local-player caller и payload удержания
-    -- в доступном dump не подтверждены; такие абилки намеренно пропускаются.
+    -- A completed SendKey call only proves that input was sent, not that gameplay handled it.
+    -- Prefer observed cooldown feedback; if none appears, try the historical direct-remote path.
+    if ab.key and state.sendAbilityKey then
+        local beforeCooldown
+        if cooldown then
+            local ok, value = pcall(function() return tonumber(cooldown.Value) end)
+            if ok then beforeCooldown = value end
+        end
+        local sent, reason = state.sendAbilityKey(ab.key)
+        if sent then
+            local deadline = os.clock() + 0.30
+            local function cooldownObserved()
+                if not cooldown then return false end
+                local ok, value = pcall(function() return tonumber(cooldown.Value) end)
+                return ok and value ~= nil and value > 0
+                    and (beforeCooldown == nil or value > beforeCooldown)
+            end
+            while alive() and running() and os.clock() < deadline do
+                if cooldownObserved() then return true end
+                task.wait(0.05)
+            end
+            if cooldownObserved() then return true end
+            if not alive() or not running() then return false end
+            abilityStatus("key sent without cooldown confirmation; trying historical remote fallback (unverified): " .. ab.name)
+        elseif state.abilityInputIssue ~= reason then
+            state.abilityInputIssue = reason
+            abilityStatus("ability key input unavailable for " .. ab.name .. ": " .. tostring(reason) .. "; trying remote fallback")
+        end
+    end
+    -- Hold=true has no verified local-player hold/release semantics in the available dump.
     if ab.mouse then return safeFire(remote, epos) end
     return safeFire(remote)
 end
@@ -1229,10 +1550,16 @@ CONNS[#CONNS + 1] = task.spawn(function()
         task.wait(0.12)
         if not running() then continue end
 
+        if LP.PlayerGui:FindFirstChild("ClickQTEGui") then task.wait(0.1); continue end
         local ch, hum, root = getChar()
         if not ch or not inMatch() then continue end
         local playable = currentPlayable()
-        if not playable then continue end
+        if not playable then
+            if hum.MaxHealth < 1000 then
+                abilityStatus(string.format("ability detection blocked by current MaxHealth threshold: %.0f < 1000", hum.MaxHealth))
+            end
+            continue
+        end
         if CFG.PlayableSelection == NO_PLAYABLE then continue end
         if CFG.PlayableSelection and CFG.PlayableSelection ~= AUTO_PLAYABLE
             and CFG.PlayableSelection ~= playable then
@@ -1244,7 +1571,10 @@ CONNS[#CONNS + 1] = task.spawn(function()
         if not remotes or not list then continue end
 
         local enemy, dist, epos = nearestEnemy(root.Position)
-        if not enemy then continue end
+        if not enemy then
+            abilityStatus("abilities waiting: no hostile AI target found")
+            continue
+        end
         state.enemyDist = dist
 
         local cd = ch:FindFirstChild("CooldownsFolder")
@@ -1266,7 +1596,7 @@ CONNS[#CONNS + 1] = task.spawn(function()
 
                 local remote = remotes:FindFirstChild(ab.name)
                 if remote then
-                    if fireAbility(remote, ab, epos) then ab.last = now end
+                    if fireAbility(remote, ab, epos, cdv) then ab.last = now end
                 end
             end
         end
@@ -1284,7 +1614,7 @@ CONNS[#CONNS + 1] = task.spawn(function()
                             and not CFG.AbilityOff["Click"]
                             and now - clickAb.last >= CFG.ClickInterval
                             and (not cdv or cdv.Value <= 0)
-                            and fireAbility(click, clickAb, epos) then
+                            and fireAbility(click, clickAb, epos, cdv) then
                             clickAb.last = now
                         end
                         break
@@ -1503,13 +1833,10 @@ CONNS[#CONNS + 1] = RunService.Heartbeat:Connect(function()
     setOrbitNoclip(ch)
 
     if movementMode == "Overhead orbit" then
+        -- Use the cached model/root position, not the rotating world-axis bounding-box center.
+        -- The latter shifts as the enemy turns and can feed jitter into the face-down CFrame.
         local enemyCenter = epos
         local halfHeight = math.max(3, (tonumber(modelSize(enemy)) or 10) * 0.5)
-        local boundsOk, boundsCFrame, boundsSize = pcall(function() return enemy:GetBoundingBox() end)
-        if boundsOk and typeof(boundsCFrame) == "CFrame" and typeof(boundsSize) == "Vector3" then
-            enemyCenter = boundsCFrame.Position
-            halfHeight = math.max(3, boundsSize.Y * 0.5)
-        end
         local clearance = math.clamp(tonumber(CFG.OverheadOrbitOffset) or 24, 5, 200)
         local desired = Vector3.new(enemyCenter.X, enemyCenter.Y + halfHeight + clearance, enemyCenter.Z)
         local delta = desired - root.Position
@@ -1677,10 +2004,13 @@ local function gunFarm()
     end
     if gunHeldTool and gunHeldTool ~= tool then releaseGun() end
 
-    -- наведение на врага, чтобы штатный Activated стрелял туда же
-    pcall(function()
-        root.CFrame = CFrame.lookAt(root.Position, Vector3.new(epos.X, root.Position.Y, epos.Z))
-    end)
+    -- Overhead orbit owns the root orientation; do not let gunFarm overwrite it.
+    -- In that mode the existing face-down angle is also the gun's line toward the target.
+    if CFG.FlightMode ~= "Overhead orbit" then
+        pcall(function()
+            root.CFrame = CFrame.lookAt(root.Position, Vector3.new(epos.X, root.Position.Y, epos.Z))
+        end)
+    end
 
     if CONTINUOUS_GUNS[tool.Name] then
         if gunHeldTool ~= tool then
@@ -1724,12 +2054,23 @@ end
 -- Optional progression actions are disabled by default and rate-limited.
 local analysisCheckAt = 0
 local function autoAnalysisStep()
-    if not CFG.AutoAnalysis or os.clock() - analysisCheckAt < 20 then return end
-    analysisCheckAt = os.clock()
+    if not CFG.AutoAnalysis then return end
+    local now = os.clock()
+    if now < analysisCheckAt then return end
     local analysisRemote = ReplicatedStorage:FindFirstChild("QuestRemote2")
     local stats = LP:FindFirstChild("leaderstats")
     local analysis = stats and stats:FindFirstChild("Analysis")
-    if not analysisRemote or not analysis then return end
+    if not analysisRemote or not analysisRemote:IsA("RemoteFunction") then
+        analysisCheckAt = now + 3
+        state.note = "Analysis automation waiting for QuestRemote2 RemoteFunction"
+        return
+    end
+    if not analysis then
+        analysisCheckAt = now + 3
+        state.note = "Analysis automation waiting for leaderstats.Analysis"
+        return
+    end
+    analysisCheckAt = now + 20
 
     local selectedCategory = CFG.AnalysisCategory or "All"
     local targetLevel = math.max(0, math.floor(tonumber(CFG.AnalysisTargetLevel) or 5))
@@ -1933,6 +2274,381 @@ local function autoShopStep()
     end
 end
 
+local lobbyShopModuleCache = {}
+local lobbyShopAttempted, lobbyShopPending = {}, {}
+local lobbyShopNextCheck = 0
+local lobbyBadgeState = {}
+
+local function resetLobbyShopPurchaseState()
+    table.clear(lobbyShopAttempted)
+    table.clear(lobbyShopPending)
+    lobbyShopNextCheck = 0
+end
+
+local function getLobbyShopModule(moduleName, folderName)
+    local cacheKey = (folderName or "ReplicatedStorage") .. "/" .. moduleName
+    local cached = lobbyShopModuleCache[cacheKey]
+    if cached ~= nil then return cached ~= false and cached or nil end
+    local container = folderName and ReplicatedStorage:FindFirstChild(folderName) or ReplicatedStorage
+    local moduleScript = container and container:FindFirstChild(moduleName)
+    if not moduleScript then return nil end
+    local ok, data = pcall(require, moduleScript)
+    if not ok or type(data) ~= "table" then
+        lobbyShopModuleCache[cacheKey] = false
+        return nil
+    end
+    lobbyShopModuleCache[cacheKey] = data
+    return data
+end
+
+local function hasDevProduct(data)
+    return type(data) == "table" and (data.DevProductId ~= nil or data.DeveloperProductId ~= nil)
+end
+
+local function lobbyShopEntriesFor(shopType, category)
+    local choices, map = { "None" }, {}
+    if type(shopType) ~= "string" or type(category) ~= "string" or category == "None" then return choices, map end
+    local source
+    if shopType == "Character" then
+        local catalog = getLobbyShopModule("CharacterBuyModule", "Shops")
+        source = catalog and catalog.Characters
+    elseif shopType == "Equipment" then
+        local catalog = getLobbyShopModule("EquipmentBuyModule", "Shops")
+        source = catalog and catalog.ShopLists and catalog.ShopLists[category]
+    elseif shopType == "Material" and category == "Materials" then
+        source = getLobbyShopModule("CraftingConfig")
+    end
+    if type(source) ~= "table" then return choices, map end
+    for name, data in pairs(source) do
+        local categoryMatches = shopType ~= "Character" or (type(data) == "table" and data.Category == category)
+        if type(name) == "string" and type(data) == "table" and categoryMatches and not hasDevProduct(data) then
+            choices[#choices + 1] = name
+            map[name] = { shopType = shopType, category = category, name = name, data = data }
+        end
+    end
+    table.sort(choices, function(a, b)
+        if a == "None" then return true end
+        if b == "None" then return false end
+        return a < b
+    end)
+    return choices, map
+end
+
+local function lobbyShopCategories(shopType)
+    local categories, seen = { "None" }, {}
+    local function addCategory(name, entries, isCharacter)
+        if type(name) ~= "string" or name == "" or seen[name] or type(entries) ~= "table" then return end
+        for _, data in pairs(entries) do
+            local matches = not isCharacter or (type(data) == "table" and data.Category == name)
+            if type(data) == "table" and matches and not hasDevProduct(data) then
+                seen[name] = true
+                categories[#categories + 1] = name
+                return
+            end
+        end
+    end
+    if shopType == "Character" then
+        local catalog = getLobbyShopModule("CharacterBuyModule", "Shops")
+        for _, data in pairs(catalog and catalog.Characters or {}) do
+            if type(data) == "table" then addCategory(data.Category, catalog.Characters, true) end
+        end
+    elseif shopType == "Equipment" then
+        local catalog = getLobbyShopModule("EquipmentBuyModule", "Shops")
+        for category, entries in pairs(catalog and catalog.ShopLists or {}) do addCategory(category, entries, false) end
+    elseif shopType == "Material" then
+        local catalog = getLobbyShopModule("CraftingConfig")
+        addCategory("Materials", catalog, false)
+    end
+    table.sort(categories, function(a, b)
+        if a == "None" then return true end
+        if b == "None" then return false end
+        return a < b
+    end)
+    return categories
+end
+
+local function availableLobbyPartnerChoices()
+    local choices, map = { "None" }, {}
+    local characters = LP:FindFirstChild("Characters")
+    if characters then
+        for _, value in ipairs(characters:GetDescendants()) do
+            if value:IsA("BoolValue") and value.Value == true then
+                local category = value.Parent and value.Parent.Name or "Characters"
+                local label = category .. " / " .. value.Name
+                if map[label] == nil then
+                    choices[#choices + 1] = label
+                    map[label] = value
+                end
+            end
+        end
+    end
+    table.sort(choices, function(a, b)
+        if a == "None" then return true end
+        if b == "None" then return false end
+        return a < b
+    end)
+    return choices, map
+end
+
+local function lobbyShopItemCount(itemName)
+    local inventory = LP:FindFirstChild("Inventory")
+    local items = inventory and inventory:FindFirstChild("Items")
+    local value = items and items:FindFirstChild(itemName)
+    return numericValue(value)
+end
+
+local function lobbyCharacterOwned(name, playable)
+    if playable then
+        local data = LP:FindFirstChild("PlayableData")
+        local ownedValue = data and data:FindFirstChild(name)
+        return ownedValue ~= nil and ownedValue:IsA("BoolValue") and ownedValue.Value == true
+    end
+    local characters = LP:FindFirstChild("Characters")
+    if not characters then return false end
+    for _, categoryFolder in ipairs(characters:GetChildren()) do
+        local ownedValue = categoryFolder:FindFirstChild(name)
+        if ownedValue and ownedValue:IsA("BoolValue") and ownedValue.Value == true then return true end
+    end
+    return false
+end
+
+local function lobbyEntryOwned(entry)
+    if entry.shopType == "Character" then
+        return lobbyCharacterOwned(entry.name, entry.data.IsPlayable == true)
+    elseif entry.shopType == "Equipment" then
+        local inventory = LP:FindFirstChild("Inventory")
+        local folderName = entry.category == "Jetpacks" and "Jetpack" or entry.category
+        local folder = inventory and inventory:FindFirstChild(folderName)
+        local value = folder and folder:FindFirstChild(entry.name)
+        return value ~= nil and value:IsA("BoolValue") and value.Value == true
+    end
+    return false
+end
+
+local function normalizeLobbyList(value)
+    if type(value) == "string" then return { value } end
+    if type(value) ~= "table" then return {} end
+    local result = {}
+    for _, item in ipairs(value) do
+        if type(item) == "string" then result[#result + 1] = item end
+    end
+    return result
+end
+
+local function lobbyQuestComplete(questName)
+    local quests = LP:FindFirstChild("Quests")
+    local quest = quests and quests:FindFirstChild(questName)
+    return quest ~= nil and quest:GetAttribute("Completed") == true
+end
+
+local function lobbyBadgeOwned(badgeId)
+    if type(badgeId) ~= "number" or badgeId <= 0 or badgeId ~= math.floor(badgeId) then
+        return false, "invalid badge requirement in local catalog"
+    end
+    local cached = lobbyBadgeState[badgeId]
+    if cached == true then return true end
+    if cached == false then return false, "required badge missing or could not be verified" end
+    if cached == "pending" then return false, "checking required badge; no purchase sent" end
+    lobbyBadgeState[badgeId] = "pending"
+    task.spawn(function()
+        local ok, ownsBadge = pcall(function()
+            return game:GetService("BadgeService"):UserHasBadgeAsync(LP.UserId, badgeId)
+        end)
+        lobbyBadgeState[badgeId] = ok and ownsBadge == true or false
+    end)
+    return false, "checking required badge; no purchase sent"
+end
+
+local function lobbyPurchaseReady(entry)
+    local data = entry.data
+    if hasDevProduct(data) then return false, "Robux item is excluded; no purchase sent" end
+    if lobbyEntryOwned(entry) then return false, "selected lobby item is already owned" end
+    local resourcesRequired = tonumber(data.Resources) or 0
+    if resourcesRequired > 0 then
+        local resources = leaderVal("Resources")
+        if resources == nil then return false, "lobby shop blocked: Resources stat unavailable" end
+        if resources < resourcesRequired then
+            return false, string.format("lobby item needs Resources %d/%d", resources, resourcesRequired)
+        end
+    end
+    local levelRequired = tonumber(data.UniverseLevel or data["Universe Level"]) or 0
+    if levelRequired > 0 then
+        local level = leaderVal("Universe Level")
+        if level == nil then return false, "lobby shop blocked: Universe Level stat unavailable" end
+        if level < levelRequired then return false, string.format("lobby item needs Universe Level %d/%d", level, levelRequired) end
+    end
+    local itemCosts = data.Items or data.ItemRequired
+    if type(itemCosts) == "table" then
+        for itemName, amount in pairs(itemCosts) do
+            amount = tonumber(amount)
+            if type(itemName) ~= "string" or not amount or amount < 0 then return false, "invalid item requirement in local catalog" end
+            if amount > 0 then
+                local count = lobbyShopItemCount(itemName)
+                if count == nil then return false, "required inventory item unavailable: " .. itemName end
+                if count < amount then return false, string.format("lobby item needs %s %d/%d", itemName, count, amount) end
+            end
+        end
+    end
+    if type(data.Analysis) == "table" then
+        for statName, required in pairs(data.Analysis) do
+            required = tonumber(required)
+            if type(statName) ~= "string" or not required or required < 0 then return false, "invalid Analysis requirement in local catalog" end
+            if required > 0 then
+                local current = shopStat(statName)
+                if current == nil then return false, "Analysis stat unavailable: " .. statName end
+                if current < required then return false, string.format("lobby item needs Analysis %s %d/%d", statName, current, required) end
+            end
+        end
+    end
+    for _, questName in ipairs(normalizeLobbyList(data.Quest or data.BeatQuest)) do
+        if not lobbyQuestComplete(questName) then return false, "lobby item quest not completed: " .. questName end
+    end
+    for _, name in ipairs(normalizeLobbyList(data.RequiredCharacter)) do
+        if not lobbyCharacterOwned(name, false) then return false, "required character not owned: " .. name end
+    end
+    for _, name in ipairs(normalizeLobbyList(data.RequiredPlayable)) do
+        if not lobbyCharacterOwned(name, true) then return false, "required playable not owned: " .. name end
+    end
+    if data.RequiredBadgeId ~= nil then
+        local ownedBadge, reason = lobbyBadgeOwned(data.RequiredBadgeId)
+        if not ownedBadge then return false, reason end
+    end
+    if type(data.BadgeRequired) == "table" then
+        for _, badgeId in pairs(data.BadgeRequired) do
+            local ownedBadge, reason = lobbyBadgeOwned(badgeId)
+            if not ownedBadge then return false, reason end
+        end
+    end
+    return true
+end
+
+local function lobbyPurchaseStateKey(entry)
+    return table.concat({ entry.shopType, entry.category, entry.name }, "\0")
+end
+
+local function autoLobbyShopStep()
+    if not CFG.AutoLobbyPurchase then
+        resetLobbyShopPurchaseState()
+        return
+    end
+    if inMatch() or shopActive() then return end
+    if os.clock() < lobbyShopNextCheck then return end
+    lobbyShopNextCheck = os.clock() + 1.5
+    local shopType, category, itemName = CFG.LobbyPurchaseType, CFG.LobbyPurchaseCategory, CFG.LobbyPurchaseItem
+    if shopType == "None" or category == "None" or itemName == "None" then return end
+    local _, entries = lobbyShopEntriesFor(shopType, category)
+    local entry = entries[itemName]
+    if not entry then state.note = "selected lobby item is unavailable in the local shop catalog"; return end
+    local key = lobbyPurchaseStateKey(entry)
+    local pending = lobbyShopPending[key]
+    if pending then
+        local confirmed = lobbyEntryOwned(entry)
+        if entry.shopType == "Material" then
+            local current = lobbyShopItemCount(entry.name)
+            confirmed = current ~= nil and current > pending.baseline
+        end
+        if confirmed then
+            pending.confirmed = true
+            state.note = "lobby purchase confirmed by local ownership/inventory"
+        elseif os.clock() - pending.sentAt < 20 then
+            state.note = pending.accepted and "lobby purchase accepted; waiting for local ownership update" or "material request sent; waiting for inventory confirmation"
+        else
+            state.note = pending.accepted and "server accepted purchase, but ownership update was not observed" or "material request sent; no inventory confirmation observed"
+        end
+        return
+    end
+    if lobbyShopAttempted[key] then return end
+    local ready, reason = lobbyPurchaseReady(entry)
+    if not ready then state.note = reason; return end
+    local remote, callOk, accepted, message
+    if shopType == "Character" then
+        remote = ReplicatedStorage:FindFirstChild("CharacterShopPurchase")
+        if not remote or not remote:IsA("RemoteFunction") then state.note = "CharacterShopPurchase RemoteFunction unavailable; no request sent"; return end
+        lobbyShopAttempted[key] = true
+        callOk, accepted, message = pcall(function() return remote:InvokeServer(entry.category, entry.name) end)
+    elseif shopType == "Equipment" then
+        remote = ReplicatedStorage:FindFirstChild("EquipmentShopPurchase")
+        if not remote or not remote:IsA("RemoteFunction") then state.note = "EquipmentShopPurchase RemoteFunction unavailable; no request sent"; return end
+        lobbyShopAttempted[key] = true
+        callOk, accepted, message = pcall(function() return remote:InvokeServer(entry.category, entry.name, false) end)
+    elseif shopType == "Material" then
+        local events = ReplicatedStorage:FindFirstChild("Events")
+        remote = events and events:FindFirstChild("BuyCraftingItem")
+        if not remote or not remote:IsA("RemoteEvent") then state.note = "BuyCraftingItem RemoteEvent unavailable; no request sent"; return end
+        local baseline = lobbyShopItemCount(entry.name) or 0
+        lobbyShopAttempted[key] = true
+        callOk = pcall(function() remote:FireServer(entry.name) end)
+        if callOk then
+            lobbyShopPending[key] = { entry = entry, baseline = baseline, sentAt = os.clock(), accepted = false }
+            state.note = "material request sent once; waiting for inventory confirmation"
+        else
+            state.note = "material request failed locally; one attempt made"
+        end
+        return
+    else
+        return
+    end
+    if not callOk then
+        state.note = "lobby purchase call failed locally; one attempt made"
+    elseif accepted == true then
+        lobbyShopPending[key] = { entry = entry, sentAt = os.clock(), accepted = true }
+        state.note = "lobby purchase accepted; waiting for local ownership update"
+    else
+        state.note = "lobby purchase rejected: " .. tostring(message or "server returned no success message")
+    end
+end
+
+local lobbyPartnerEquipAttempted, lobbyPartnerEquipPending = {}, {}
+local lobbyPartnerEquipNextCheck = 0
+local function resetLobbyPartnerEquipState()
+    table.clear(lobbyPartnerEquipAttempted)
+    table.clear(lobbyPartnerEquipPending)
+    lobbyPartnerEquipNextCheck = 0
+end
+
+local function autoLobbyPartnerEquipStep()
+    if not CFG.AutoLobbyPartnerEquip then
+        resetLobbyPartnerEquipState()
+        return
+    end
+    if inMatch() or shopActive() then return end
+    if os.clock() < lobbyPartnerEquipNextCheck then return end
+    lobbyPartnerEquipNextCheck = os.clock() + 1.5
+    local selection = CFG.LobbyPartnerSelection
+    if type(selection) ~= "string" or selection == "None" then return end
+    local _, map = availableLobbyPartnerChoices()
+    local characterValue = map[selection]
+    if not characterValue or not characterValue:IsA("BoolValue") or characterValue.Value ~= true then
+        state.note = "selected lobby partner is not currently owned; no request sent"
+        return
+    end
+    local pending = lobbyPartnerEquipPending[selection]
+    if characterValue:GetAttribute("Selected") == true then
+        if pending then pending.confirmed = true end
+        state.note = pending and "lobby partner equip confirmed by Selected attribute" or "lobby partner is already selected"
+        return
+    end
+    if pending then
+        state.note = os.clock() - pending.sentAt < 20
+            and "lobby partner selection request sent; waiting for Selected attribute"
+            or "lobby partner request sent; Selected attribute did not update"
+        return
+    end
+    if lobbyPartnerEquipAttempted[selection] then return end
+    local remote = Events:FindFirstChild("InventorySelect")
+    if not remote or not remote:IsA("RemoteEvent") then
+        state.note = "InventorySelect RemoteEvent unavailable; no equip request sent"
+        return
+    end
+    lobbyPartnerEquipAttempted[selection] = true
+    if safeFire(remote, "CharacterSelect", characterValue) then
+        lobbyPartnerEquipPending[selection] = { sentAt = os.clock() }
+        state.note = "lobby partner request sent once; waiting for Selected attribute"
+    else
+        state.note = "lobby partner equip request failed locally; one attempt made"
+    end
+end
+
 --============================== ГЛАВНЫЙ ЦИКЛ ==================================
 local lastPhase = nil
 local lobbyStuckSince = nil
@@ -1965,11 +2681,17 @@ CONNS[#CONNS + 1] = task.spawn(function()
             autoAnalysisStep()
             autoUniverseLevelStep()
             autoShopStep()
+            autoLobbyShopStep()
+            autoLobbyPartnerEquipStep()
             local ph = phase()
             state.phase = ph
 
             if ph ~= lastPhase then
+                local previousPhase = lastPhase
                 lastPhase = ph
+                if previousPhase == "prep" and ph == "combat" and not transformPending then
+                    lastTransform = 0 -- retry immediately after a rejected prep-phase attempt
+                end
                 log("phase ->", ph)
                 if ph == "prep" or ph == "lobby" then
                     resetMatchFlags()
@@ -1997,6 +2719,10 @@ CONNS[#CONNS + 1] = task.spawn(function()
 
             elseif ph == "prep" then
                 prepStep()
+                local target = selectedPlayableTarget()
+                if target and hasProtocol() then
+                    tryTransform(target) -- use the purchased Tool as soon as it is present
+                end
 
             else -- combat
                 local playable = currentPlayable()
@@ -2015,10 +2741,13 @@ CONNS[#CONNS + 1] = task.spawn(function()
                     end
                 else
                     spawnPartner()
-                    if target then buyProtocol(target) end
-                    if target and isAffordable(target) and modeOk() then
+                    if target then buyProtocol() end
+                    local targetAffordable = target and isAffordable(target) or false
+                    if target then
+                        -- Always enter the guarded handler in combat so it can transform when ready and report the exact blocker otherwise.
                         tryTransform(target)
-                    elseif target and CFG.WaitForTop then
+                    end
+                    if target and not targetAffordable and CFG.WaitForTop then
                         local ch, hum = getChar()
                         local cheap = cheapestAffordable()
                         local hpR = (ch and hum) and (hum.Health / hum.MaxHealth) or 1
@@ -2038,14 +2767,18 @@ CONNS[#CONNS + 1] = task.spawn(function()
                                 log("cannot evaluate playable requirements:", costError or "leaderstat UniversePiece missing")
                             end
                         end
-                    elseif target then
+                    elseif target and not targetAffordable then
                         local cheap = cheapestAffordable()
-                        if cheap and modeOk() then tryTransform(cheap) end
-                    else
+                        if cheap and cheap ~= target and modeOk() then tryTransform(cheap) end
+                    elseif not target then
                         state.note = noPlayableSelected and "gun farm only" or "no owned playable; gun farm"
                     end
 
-                    gunFarm()
+                    if transformPending then
+                        releaseGun()
+                    else
+                        gunFarm()
+                    end
                 end
             end
         end)
@@ -2120,6 +2853,11 @@ function AstraUI.new(options)
     local self = setmetatable({}, AstraUI)
     self._connections = {}
     self._destroyed = false
+    self._settingControls = {}
+    self._settingPopup = nil
+    self._settingPopupPanel = nil
+    self._settingPopupConnections = {}
+    self._settingPopupCleanup = nil
     self._onClose = options.OnClose
     self._tabs = {}
     self._activeTab = nil
@@ -2302,10 +3040,53 @@ function AstraUI.new(options)
     if toggleKey then
         self:_connect(UserInputService.InputBegan, function(input, processed)
             if not processed and input.KeyCode == toggleKey and not self._destroyed then
+                if self._settingPopup then self:_closeSettingPopup() end
                 main.Visible = not main.Visible
             end
         end)
     end
+
+    local function pointInside(object, point)
+        if not object or not object.Parent then return false end
+        local position, size = object.AbsolutePosition, object.AbsoluteSize
+        return point.X >= position.X and point.Y >= position.Y
+            and point.X <= position.X + size.X and point.Y <= position.Y + size.Y
+    end
+    local function visibleToRoot(object)
+        local current = object
+        while current and current ~= gui do
+            if current:IsA("GuiObject") and not current.Visible then return false end
+            current = current.Parent
+        end
+        return current == gui and gui.Enabled
+    end
+    self:_connect(UserInputService.InputBegan, function(input)
+        if self._destroyed then return end
+        local point = Vector2.new(input.Position.X, input.Position.Y)
+        if self._settingPopup then
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                and not pointInside(self._settingPopupPanel, point) then
+                self:_closeSettingPopup()
+            elseif input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.Escape then
+                self:_closeSettingPopup()
+            end
+            return
+        end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton2 or not main.Visible then return end
+        if UserInputService:GetFocusedTextBox() then return end
+        for _, entry in ipairs(self._settingControls) do
+            local list = entry.Spec and entry.Spec.List
+            if list and list.Parent and list.Visible and visibleToRoot(list) and pointInside(list, point) then return end
+        end
+        for index = #self._settingControls, 1, -1 do
+            local entry = self._settingControls[index]
+            local control = entry and entry.Control
+            if control and control.Parent and visibleToRoot(control) and pointInside(control, point) then
+                self:_openSettingPopup(entry.Spec)
+                return
+            end
+        end
+    end)
 
     return self
 end
@@ -2322,6 +3103,254 @@ function AstraUI:_newControl(parent, height)
         BackgroundColor3 = self._theme.Raised,
         BorderSizePixel = 0,
     }, parent)
+end
+
+function AstraUI:_registerSetting(control, spec)
+    if control and spec then
+        table.insert(self._settingControls, { Control = control, Spec = spec })
+    end
+end
+
+function AstraUI:_closeSettingPopup()
+    if type(self._settingPopupCleanup) == "function" then
+        pcall(self._settingPopupCleanup)
+        self._settingPopupCleanup = nil
+    end
+    for _, connection in ipairs(self._settingPopupConnections) do
+        if connection.Connected then connection:Disconnect() end
+    end
+    table.clear(self._settingPopupConnections)
+    local popup = self._settingPopup
+    self._settingPopup = nil
+    self._settingPopupPanel = nil
+    self._settingPopupSpec = nil
+    self._settingPopupControl = nil
+    self._settingPopupRenderer = nil
+    if popup and popup.Parent then popup:Destroy() end
+end
+
+function AstraUI:_openSettingPopup(spec)
+    if self._destroyed or not spec or not self._gui then return end
+    self:_closeSettingPopup()
+    self._settingPopupSpec = spec
+
+    local popupConnections = self._settingPopupConnections
+    local function connect(signal, callback)
+        local connection = signal:Connect(callback)
+        table.insert(popupConnections, connection)
+        return connection
+    end
+    local function readValue()
+        if type(spec.Get) ~= "function" then return "—" end
+        local ok, value = pcall(spec.Get)
+        if ok then return value end
+        return "—"
+    end
+    local function currentItemAvailable(value)
+        local ok, items = pcall(spec.GetItems or function() return {} end)
+        if not ok or type(items) ~= "table" then return false end
+        for _, item in ipairs(items) do
+            if item == value then return true end
+        end
+        return false
+    end
+    local height = spec.Type == "dropdown" and 420 or (spec.Type == "slider" and 280 or 220)
+    local overlay = make("Frame", {
+        Name = "SettingAdvancedOverlay", Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.42,
+        BorderSizePixel = 0, Active = true, ZIndex = 80,
+    }, self._gui)
+    self._settingPopup = overlay
+
+    local panel = make("Frame", {
+        Name = "SettingAdvancedPanel", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.42, 0, 0, height),
+        BackgroundColor3 = self._theme.Surface, BorderSizePixel = 0, ZIndex = 81,
+    }, overlay)
+    self._settingPopupPanel = panel
+    make("UISizeConstraint", { MinSize = Vector2.new(280, 200), MaxSize = Vector2.new(420, 420) }, panel)
+    corner(panel, 11); stroke(panel, self._theme.Stroke, 0.08)
+    make("TextLabel", {
+        Position = UDim2.new(0, 15, 0, 8), Size = UDim2.new(1, -58, 0, 22),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "ADVANCED SETTING",
+        TextColor3 = self._theme.Accent, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 82,
+    }, panel)
+    local closeButton = make("TextButton", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -9, 0, 7),
+        Size = UDim2.fromOffset(28, 25), BackgroundColor3 = self._theme.Raised,
+        BorderSizePixel = 0, AutoButtonColor = false, Font = Enum.Font.GothamBold,
+        Text = "×", TextColor3 = self._theme.Muted, TextSize = 17, ZIndex = 83,
+    }, panel)
+    corner(closeButton, 6)
+    make("TextLabel", {
+        Position = UDim2.new(0, 15, 0, 35), Size = UDim2.new(1, -30, 0, 24),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium,
+        Text = tostring(spec.Label or "Setting"), TextColor3 = self._theme.Text,
+        TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 82,
+    }, panel)
+    local currentLabel = make("TextLabel", {
+        Position = UDim2.new(0, 15, 0, 61), Size = UDim2.new(1, -30, 0, 24),
+        BackgroundTransparency = 1, Font = Enum.Font.Gotham,
+        Text = "Current: " .. tostring(readValue()),
+        TextColor3 = self._theme.Muted, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 82,
+    }, panel)
+    local function refreshCurrent()
+        currentLabel.Text = "Current: " .. tostring(readValue())
+    end
+    local function makePopupButton(name, text, position, size)
+        local button = make("TextButton", {
+            Name = name, Position = position, Size = size,
+            BackgroundColor3 = self._theme.Raised, BorderSizePixel = 0,
+            AutoButtonColor = false, Font = Enum.Font.GothamMedium,
+            Text = text, TextColor3 = self._theme.Text, TextSize = 10,
+            ZIndex = 84,
+        }, panel)
+        corner(button, 6)
+        stroke(button, self._theme.Stroke, 0.28)
+        return button
+    end
+    local resetButton = makePopupButton("ResetDefault", "Reset to default", UDim2.new(0, 12, 1, -39), UDim2.new(1, -24, 0, 27))
+    local refreshEditor
+    connect(closeButton.Activated, function() self:_closeSettingPopup() end)
+    connect(resetButton.Activated, function()
+        local resetValue = spec.Default
+        if spec.Type == "dropdown" and not currentItemAvailable(resetValue) then
+            local ok, items = pcall(spec.GetItems or function() return {} end)
+            resetValue = ok and type(items) == "table" and items[1] or nil
+        end
+        if resetValue ~= nil and type(spec.Set) == "function" then spec.Set(resetValue, true) end
+        refreshCurrent()
+        if refreshEditor then refreshEditor() end
+    end)
+
+    if spec.Type == "toggle" then
+        local stateButton = makePopupButton("ToggleValue", "", UDim2.new(0, 12, 0, 101), UDim2.new(1, -24, 0, 40))
+        local function refreshToggle()
+            local enabled = readValue() == true
+            stateButton.Text = enabled and "Enabled  ·  click to disable" or "Disabled  ·  click to enable"
+            stateButton.BackgroundColor3 = enabled and self._theme.AccentDark or self._theme.Raised
+            refreshCurrent()
+        end
+        connect(stateButton.Activated, function()
+            if type(spec.Set) == "function" then spec.Set(readValue() ~= true, true) end
+            refreshToggle()
+        end)
+        refreshToggle()
+    elseif spec.Type == "slider" then
+        local inputBox = make("TextBox", {
+            Position = UDim2.new(0, 12, 0, 103), Size = UDim2.new(1, -112, 0, 31),
+            BackgroundColor3 = self._theme.Raised, BorderSizePixel = 0,
+            ClearTextOnFocus = false, Font = Enum.Font.Gotham, Text = tostring(readValue()),
+            TextColor3 = self._theme.Text, PlaceholderText = "Enter a value",
+            PlaceholderColor3 = self._theme.Muted, TextSize = 11, ZIndex = 84,
+        }, panel)
+        corner(inputBox, 6); make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 6) }, inputBox)
+        refreshEditor = function() inputBox.Text = tostring(readValue()) end
+        local applyButton = makePopupButton("ApplyValue", "Apply", UDim2.new(1, -88, 0, 103), UDim2.new(0, 76, 0, 31))
+        local step = tonumber(spec.Step) or 0
+        local minimum, maximum = tonumber(spec.Minimum) or 0, tonumber(spec.Maximum) or 100
+        local increment = step > 0 and step or math.max((maximum - minimum) / 100, 0.000001)
+        local minusButton = makePopupButton("StepDown", "−  Step", UDim2.new(0, 12, 0, 148), UDim2.new(0.5, -18, 0, 31))
+        local plusButton = makePopupButton("StepUp", "+  Step", UDim2.new(0.5, 6, 0, 148), UDim2.new(0.5, -18, 0, 31))
+        local details = make("TextLabel", {
+            Position = UDim2.new(0, 14, 0, 186), Size = UDim2.new(1, -28, 0, 32),
+            BackgroundTransparency = 1, Font = Enum.Font.Gotham,
+            Text = string.format("Range: %s – %s    Step: %s", tostring(minimum), tostring(maximum), tostring(step)),
+            TextColor3 = self._theme.Muted, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left,
+            TextWrapped = true, ZIndex = 82,
+        }, panel)
+        local function applySlider(value)
+            if type(spec.Set) == "function" then spec.Set(value, true) end
+            inputBox.Text = tostring(readValue())
+            refreshCurrent()
+        end
+        connect(applyButton.Activated, function()
+            local value = tonumber(inputBox.Text)
+            if value == nil then
+                details.Text = "Enter a valid number within the range."
+                return
+            end
+            details.Text = string.format("Range: %s – %s    Step: %s", tostring(minimum), tostring(maximum), tostring(step))
+            applySlider(value)
+        end)
+        connect(inputBox.FocusLost, function(enterPressed)
+            if enterPressed then
+                local value = tonumber(inputBox.Text)
+                if value ~= nil then applySlider(value) end
+            end
+        end)
+        connect(minusButton.Activated, function() applySlider((tonumber(readValue()) or minimum) - increment) end)
+        connect(plusButton.Activated, function() applySlider((tonumber(readValue()) or minimum) + increment) end)
+    elseif spec.Type == "dropdown" then
+        local filterBox = make("TextBox", {
+            Position = UDim2.new(0, 12, 0, 96), Size = UDim2.new(1, -24, 0, 29),
+            BackgroundColor3 = self._theme.Raised, BorderSizePixel = 0,
+            ClearTextOnFocus = false, Font = Enum.Font.Gotham,
+            PlaceholderText = "Filter options…", PlaceholderColor3 = self._theme.Muted,
+            Text = "", TextColor3 = self._theme.Text, TextSize = 10, ZIndex = 84,
+        }, panel)
+        corner(filterBox, 6); make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 6) }, filterBox)
+        local list = make("ScrollingFrame", {
+            Name = "Options", Position = UDim2.new(0, 12, 0, 132), Size = UDim2.new(1, -24, 1, -180),
+            BackgroundColor3 = self._theme.Background, BorderSizePixel = 0,
+            ScrollBarThickness = 3, ScrollBarImageColor3 = self._theme.Accent,
+            CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ZIndex = 83,
+        }, panel)
+        corner(list, 6); stroke(list, self._theme.Stroke, 0.2)
+        make("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, list)
+        make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+        local optionConnections = {}
+        self._settingPopupCleanup = function()
+            for _, connection in ipairs(optionConnections) do
+                if connection.Connected then connection:Disconnect() end
+            end
+            table.clear(optionConnections)
+        end
+        local function renderOptions()
+            self._settingPopupCleanup()
+            for _, child in ipairs(list:GetChildren()) do
+                if child:IsA("TextButton") then child:Destroy() end
+            end
+            local ok, values = pcall(spec.GetItems or function() return {} end)
+            if not ok or type(values) ~= "table" then values = {} end
+            local query = string.lower(filterBox.Text or "")
+            local order = 0
+            for _, item in ipairs(values) do
+                local label = tostring(item)
+                if query == "" or string.find(string.lower(label), query, 1, true) then
+                    order = order + 1
+                    local option = make("TextButton", {
+                        LayoutOrder = order, Size = UDim2.new(1, -2, 0, 27),
+                        BackgroundColor3 = self._theme.Raised, BorderSizePixel = 0,
+                        AutoButtonColor = false, Font = Enum.Font.Gotham,
+                        Text = label, TextColor3 = self._theme.Text, TextSize = 10,
+                        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 84,
+                    }, list)
+                    corner(option, 5)
+                    table.insert(optionConnections, option.Activated:Connect(function()
+                        if not currentItemAvailable(item) then
+                            if type(self._settingPopupRenderer) == "function" then self._settingPopupRenderer() end
+                            return
+                        end
+                        if type(spec.Set) == "function" then spec.Set(item, true) end
+                        refreshCurrent()
+                        self:_closeSettingPopup()
+                    end))
+                end
+            end
+            list.CanvasPosition = Vector2.zero
+        end
+        connect(filterBox:GetPropertyChangedSignal("Text"), renderOptions)
+        self._settingPopupControl = spec.Control
+        self._settingPopupRenderer = renderOptions
+        renderOptions()
+    end
+
+    self._settingPopupConnections = popupConnections
 end
 
 function AstraUI:CreateTab(name, icon)
@@ -2521,6 +3550,10 @@ function AstraUI:CreateTab(name, icon)
                 if fire then safeCallback(callback, state) end
             end
             ui:_connect(track.Activated, function() set(not state, true) end)
+            ui:_registerSetting(control, {
+                Type = "toggle", Label = tostring(text or "Toggle"), Default = state,
+                Get = function() return state end, Set = set,
+            })
             return { Frame = control, Get = function() return state end, Set = set }
         end
 
@@ -2529,6 +3562,7 @@ function AstraUI:CreateTab(name, icon)
             assert(maximum > minimum, "Slider maximum must be greater than minimum")
             step = tonumber(step) or 0
             local value = math.clamp(tonumber(default) or minimum, minimum, maximum)
+            local defaultValue = value
             local control = ui:_newControl(sectionFrame, 54); corner(control, 7)
             make("TextLabel", {
                 Position = UDim2.new(0, 10, 0, 5), Size = UDim2.new(1, -66, 0, 18),
@@ -2579,6 +3613,11 @@ function AstraUI:CreateTab(name, icon)
             ui:_connect(UserInputService.InputEnded, function(input)
                 if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then draggingSlider = false end
             end)
+            ui:_registerSetting(control, {
+                Type = "slider", Label = tostring(text or "Slider"), Default = defaultValue,
+                Minimum = minimum, Maximum = maximum, Step = step,
+                Get = function() return value end, Set = set,
+            })
             return { Frame = control, Get = function() return value end, Set = set }
         end
 
@@ -2610,11 +3649,14 @@ function AstraUI:CreateTab(name, icon)
             corner(listFrame, 7); stroke(listFrame, theme.Stroke, 0.1)
             make("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, listFrame)
             make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
-            local function selectItem(item)
+            local function setSelected(item, fire)
                 selected = item
                 selectButton.Text = tostring(item) .. "  ▾"
+                if fire then safeCallback(callback, item) end
+            end
+            local function selectItem(item)
                 expanded = false; listFrame.Visible = false; control.ZIndex = 1
-                safeCallback(callback, item)
+                setSelected(item, true)
             end
             local function populate()
                 for _, child in ipairs(listFrame:GetChildren()) do
@@ -2639,12 +3681,24 @@ function AstraUI:CreateTab(name, icon)
                 control.ZIndex = expanded and 10 or 1
                 listFrame.Size = UDim2.new(1, 0, 0, expanded and math.min(#items * 29 + 8, 145) or 0)
             end)
-            return {
+            local controlApi = {
                 Frame = control,
                 Get = function() return selected end,
-                Set = function(item, fire) selected = item; selectButton.Text = tostring(item) .. "  ▾"; if fire then safeCallback(callback, item) end end,
-                SetItems = function(newItems) items = newItems or {}; populate() end,
+                Set = setSelected,
+                SetItems = function(newItems)
+                    items = newItems or {}
+                    populate()
+                    if ui._settingPopupControl == control and type(ui._settingPopupRenderer) == "function" then
+                        ui._settingPopupRenderer()
+                    end
+                end,
             }
+            ui:_registerSetting(control, {
+                Type = "dropdown", Label = tostring(text or "Dropdown"), Default = default, Control = control, List = listFrame,
+                Get = function() return selected end, Set = setSelected,
+                GetItems = function() return items end,
+            })
+            return controlApi
         end
 
         function section:AddTextbox(text, placeholder, callback)
@@ -2722,7 +3776,11 @@ function AstraUI:SelectTab(name)
 end
 
 function AstraUI:SetVisible(visible)
-    if not self._destroyed then self._main.Visible = visible == true end
+    if not self._destroyed then
+        local nextVisible = visible == true
+        if not nextVisible then self:_closeSettingPopup() end
+        self._main.Visible = nextVisible
+    end
 end
 
 function AstraUI:Notify(title, message, duration)
@@ -2767,10 +3825,12 @@ end
 function AstraUI:Destroy()
     if self._destroyed then return end
     self._destroyed = true
+    self:_closeSettingPopup()
     for _, connection in ipairs(self._connections) do
         if connection.Connected then connection:Disconnect() end
     end
     table.clear(self._connections)
+    table.clear(self._settingControls)
     if self._gui then self._gui:Destroy() end
 end
 
@@ -2809,6 +3869,11 @@ local selectedConfigName = "None"
 local function bindToggle(section, label, cfgKey)
     toggleControls[cfgKey] = section:AddToggle(label, CFG[cfgKey] == true, function(enabled)
         CFG[cfgKey] = enabled
+        if cfgKey == "AutoLobbyPurchase" and not enabled then resetLobbyShopPurchaseState() end
+        if cfgKey == "AutoLobbyPartnerEquip" and not enabled then resetLobbyPartnerEquipState() end
+        if cfgKey == "AutoEventQTE" and enabled and state.solveClickQTE then
+            state.solveClickQTE(LP.PlayerGui:FindFirstChild("ClickQTEGui"))
+        end
         log("toggle", label, enabled)
     end)
 end
@@ -2842,6 +3907,10 @@ local function refreshDropdown(key, items)
         or (key == "flight" and CFG.FlightMode)
         or (key == "analysisCategory" and CFG.AnalysisCategory)
         or (key == "shopItem" and CFG.ShopItem)
+        or (key == "lobbyShopType" and CFG.LobbyPurchaseType)
+        or (key == "lobbyShopCategory" and CFG.LobbyPurchaseCategory)
+        or (key == "lobbyShopItem" and CFG.LobbyPurchaseItem)
+        or (key == "lobbyPartner" and CFG.LobbyPartnerSelection)
         or (key == "profile" and selectedConfigName)
     local found = false
     for _, item in ipairs(items) do
@@ -2871,6 +3940,22 @@ local function refreshDropdown(key, items)
         elseif key == "shopItem" then
             CFG.ShopItem = "None"
             fallback = "None"
+        elseif key == "lobbyShopType" then
+            CFG.LobbyPurchaseType = "None"
+            fallback = "None"
+            resetLobbyShopPurchaseState()
+        elseif key == "lobbyShopCategory" then
+            CFG.LobbyPurchaseCategory = "None"
+            fallback = "None"
+            resetLobbyShopPurchaseState()
+        elseif key == "lobbyShopItem" then
+            CFG.LobbyPurchaseItem = "None"
+            fallback = "None"
+            resetLobbyShopPurchaseState()
+        elseif key == "lobbyPartner" then
+            CFG.LobbyPartnerSelection = "None"
+            fallback = "None"
+            resetLobbyPartnerEquipState()
         elseif key == "profile" then
             selectedConfigName = "None"
             fallback = "None"
@@ -2880,18 +3965,26 @@ local function refreshDropdown(key, items)
     control.Set(selected, false)
 end
 
-local CONFIG_DIR = "TCU_Auto/configs"
-local CONFIG_KEYS = {
+state.config = {}
+state.config.CONFIG_DIR = "TCU_Auto/configs"
+state.config.CONFIG_KEYS = {
     "Mode", "ForbiddenModes", "Priority", "PlayableSelection", "WaitForTop", "FallbackAfterWave", "FallbackHpRatio",
-    "SpawnPartner", "PartnerName", "BuyProtocol", "UpgradeTech", "AutoEquip", "GunFarm", "Abilities", "Click", "Orbit",
+    "SpawnPartner", "PartnerName", "BuyProtocol", "UpgradeTech", "AutoEquip", "GunFarm", "Abilities", "Click", "AutoEventQTE", "Orbit",
     "AdaptiveOrbit", "EnemyOrbitRadius", "EnemyOrbitHeight", "OverheadOrbitOffset", "FlameOrbitRadius", "FlameOrbitHeight", "NoclipOrbit", "LockCamera", "AFK",
-    "AutoAnalysis", "AnalysisCategory", "AnalysisTargetLevel", "AutoUniverseLevel", "UniverseLevelTarget", "AutoShopPurchase", "ShopItem", "OrbitSpeed", "MoveSpeed", "StickyTime",
+    "AutoAnalysis", "AnalysisCategory", "AnalysisTargetLevel", "AutoUniverseLevel", "UniverseLevelTarget", "AutoShopPurchase", "ShopItem",
+    "AutoLobbyPurchase", "LobbyPurchaseType", "LobbyPurchaseCategory", "LobbyPurchaseItem", "OrbitSpeed", "MoveSpeed", "StickyTime",
+    "AutoLobbyPartnerEquip", "LobbyPartnerSelection",
     "AbilityRange", "ClickRange", "ClickInterval", "AbilityMinGap", "ShieldHpRatio", "FlightMode", "RouteRootName", "RouteSpawnFolderName",
     "RouteZoneName", "RouteAltitude", "RouteMargin", "AbilityOff", "Ignore", "Heavy", "GunRange", "GunInterval", "GunSelection", "GunRemoteName", "Debug",
 }
-local CONFIG_ALLOWED = {}
-for _, key in ipairs(CONFIG_KEYS) do CONFIG_ALLOWED[key] = true end
-local CONFIG_RANGES = {
+state.config.CONFIG_ALLOWED = (function()
+    local allowed = {}
+    for _, key in ipairs(state.config.CONFIG_KEYS) do
+        allowed[key] = true
+    end
+    return allowed
+end)()
+state.config.CONFIG_RANGES = {
     FallbackAfterWave = { 1, 20 }, FallbackHpRatio = { 0.05, 0.95 }, EnemyOrbitRadius = { 15, 350 }, EnemyOrbitHeight = { 0, 80 }, OverheadOrbitOffset = { 5, 200 },
     AnalysisTargetLevel = { 0, 100 },
     FlameOrbitRadius = { 15, 300 }, FlameOrbitHeight = { 0, 40 }, UniverseLevelTarget = { 0, 3 }, OrbitSpeed = { 0.10, 2.00 },
@@ -2899,27 +3992,27 @@ local CONFIG_RANGES = {
     ClickInterval = { 0.10, 2.00 }, AbilityMinGap = { 0.10, 5.00 }, ShieldHpRatio = { 0.10, 0.95 }, RouteAltitude = { 20, 250 },
     RouteMargin = { 10, 200 }, GunRange = { 100, 1000 }, GunInterval = { 0.10, 2.00 },
 }
-local configListCache, configListAt = { "None" }, 0
-local configNameBox, configStatusLabel
+state.config.configListCache, state.config.configListAt = { "None" }, 0
+state.config.configNameBox, state.config.configStatusLabel = nil, nil
 
-local function sanitizeConfigName(raw)
+state.config.sanitizeConfigName = function(raw)
     if type(raw) ~= "string" then return nil end
     local name = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", "_")
     if name == "" or name == "None" or #name > 32 or not name:match("^[%w_-]+$") then return nil end
     return name
 end
 
-local function configPath(name)
-    return CONFIG_DIR .. "/" .. name .. ".json"
+state.config.configPath = function(name)
+    return state.config.CONFIG_DIR .. "/" .. name .. ".json"
 end
 
-local function ensureConfigDirectory()
+state.config.ensureConfigDirectory = function()
     if type(isfolder) == "function" then
-        local ok, exists = pcall(isfolder, CONFIG_DIR)
+        local ok, exists = pcall(isfolder, state.config.CONFIG_DIR)
         if ok and exists then return true end
     end
     if type(makefolder) == "function" then
-        for _, folder in ipairs({ "TCU_Auto", CONFIG_DIR }) do
+        for _, folder in ipairs({ "TCU_Auto", state.config.CONFIG_DIR }) do
             local ok = pcall(makefolder, folder)
             if not ok and type(isfolder) == "function" then
                 local checked, exists = pcall(isfolder, folder)
@@ -2932,24 +4025,24 @@ local function ensureConfigDirectory()
     return true -- try writefile; it will return the concrete filesystem error if the path is unavailable
 end
 
-local function refreshConfigNames(force)
-    if not force and os.clock() - configListAt < 2 then return table.clone(configListCache) end
-    configListAt = os.clock()
+state.config.refreshConfigNames = function(force)
+    if not force and os.clock() - state.config.configListAt < 2 then return table.clone(state.config.configListCache) end
+    state.config.configListAt = os.clock()
     if type(listfiles) ~= "function" then
-        configListCache = { "None" }
-        return table.clone(configListCache), "listfiles unavailable"
+        state.config.configListCache = { "None" }
+        return table.clone(state.config.configListCache), "listfiles unavailable"
     end
-    local ok, files = pcall(listfiles, CONFIG_DIR)
+    local ok, files = pcall(listfiles, state.config.CONFIG_DIR)
     if not ok or type(files) ~= "table" then
-        configListCache = { "None" }
-        return table.clone(configListCache), "config folder unavailable"
+        state.config.configListCache = { "None" }
+        return table.clone(state.config.configListCache), "config folder unavailable"
     end
     local names, seen = { "None" }, {}
     for _, path in ipairs(files) do
         local normalized = tostring(path):gsub("\\", "/")
         local base = normalized:match("([^/]+)$")
         local candidate = base and base:match("^(.-)%.json$")
-        local safe = candidate and sanitizeConfigName(candidate)
+        local safe = candidate and state.config.sanitizeConfigName(candidate)
         if safe and not seen[safe] then
             seen[safe] = true
             names[#names + 1] = safe
@@ -2961,117 +4054,175 @@ local function refreshConfigNames(force)
         if b == "None" then return false end
         return a < b
     end)
-    configListCache = names
+    state.config.configListCache = names
     return table.clone(names)
 end
 
-local function snapshotConfig()
+state.config.snapshotConfig = function()
     local snapshot = {}
-    for _, key in ipairs(CONFIG_KEYS) do snapshot[key] = cloneConfigValue(CFG[key]) end
+    for _, key in ipairs(state.config.CONFIG_KEYS) do snapshot[key] = cloneConfigValue(CFG[key]) end
     return snapshot
 end
 
-local function validateConfigData(data)
+state.config.validateConfigData = function(data)
+    local function validateNumber(key, value)
+        local range = state.config.CONFIG_RANGES[key]
+        if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge or not range or value < range[1] or value > range[2] then
+            return false, "invalid numeric field: " .. key
+        end
+        if (key == "FallbackAfterWave" or key == "UniverseLevelTarget" or key == "AnalysisTargetLevel") and value ~= math.floor(value) then
+            return false, "numeric field must be an integer: " .. key
+        end
+        return true
+    end
+
+    local function validateString(key, value)
+        if type(value) ~= "string" or #value > 160 then return false, "invalid string field: " .. key end
+        if key == "FlightMode" and value ~= "Map route" and value ~= "Enemy orbit" and value ~= "Overhead orbit" then return false, "unsupported FlightMode" end
+        if key == "LobbyPurchaseType" and value ~= "None" and value ~= "Character" and value ~= "Equipment" and value ~= "Material" then return false, "unsupported LobbyPurchaseType" end
+        if key == "ShopItem" and value ~= "None" then
+            local _, map = shopChoices()
+            if map[value] == nil then return false, "shop item is absent from the local ShopModule" end
+        end
+        if key == "GunRemoteName" and value ~= "FireGun" then return false, "unsupported GunRemoteName" end
+        if key == "GunSelection" and not validGunSelection(value) then return false, "unsupported GunSelection" end
+        return true
+    end
+
+    local function validatePriority(value)
+        if #value > 50 then return nil, "Priority list is too long" end
+        local copy, count = {}, 0
+        for index, item in pairs(value) do
+            if type(index) ~= "number" or index < 1 or index ~= math.floor(index) or type(item) ~= "string" or #item > 100 then
+                return nil, "invalid Priority list entry"
+            end
+            copy[index] = item
+            count = count + 1
+        end
+        if count ~= #value then return nil, "Priority list has gaps" end
+        return copy
+    end
+
+    local function validateHeavy(value)
+        local copy, count = {}, 0
+        for mapKey, interval in pairs(value) do
+            if type(mapKey) ~= "string" or #mapKey > 100 or type(interval) ~= "number"
+                or interval ~= interval or math.abs(interval) == math.huge or interval < 0 or interval > 120 then
+                return nil, "invalid ability cooldown map"
+            end
+            count = count + 1
+            if count > 100 then return nil, "ability cooldown map is too large" end
+            copy[mapKey] = interval
+        end
+        return copy
+    end
+
+    local function validateBooleanMap(key, value)
+        local copy, count = {}, 0
+        for mapKey, enabled in pairs(value) do
+            if type(mapKey) ~= "string" or #mapKey > 100 or type(enabled) ~= "boolean" then
+                return nil, "invalid boolean map: " .. key
+            end
+            count = count + 1
+            if count > 100 then return nil, "boolean map is too large: " .. key end
+            copy[mapKey] = enabled
+        end
+        return copy
+    end
+
+    local function validateTable(key, value)
+        if type(value) ~= "table" then return nil, "invalid table field: " .. key end
+        if key == "Priority" then return validatePriority(value) end
+        if key == "Heavy" then return validateHeavy(value) end
+        return validateBooleanMap(key, value)
+    end
+
+    local function validateValue(key, value, result)
+        local default = CFG_DEFAULTS[key]
+        local valueType = type(default)
+        if valueType == "boolean" then
+            if type(value) ~= "boolean" then return false, "invalid boolean field: " .. key end
+            result[key] = value
+            return true
+        elseif valueType == "number" then
+            local valid, reason = validateNumber(key, value)
+            if not valid then return false, reason end
+            result[key] = value
+            return true
+        elseif valueType == "string" then
+            local valid, reason = validateString(key, value)
+            if not valid then return false, reason end
+            result[key] = value
+            return true
+        elseif valueType == "table" then
+            local copy, reason = validateTable(key, value)
+            if not copy then return false, reason end
+            result[key] = copy
+            return true
+        end
+        return false, "unsupported config field type: " .. key
+    end
+
+    local function validateSelections(result)
+        local categoryChoices = lobbyShopCategories(result.LobbyPurchaseType)
+        local categoryValid = false
+        for _, value in ipairs(categoryChoices) do
+            if value == result.LobbyPurchaseCategory then categoryValid = true break end
+        end
+        if not categoryValid then return false, "LobbyPurchaseCategory is absent from the local shop catalog" end
+        local _, lobbyItemMap = lobbyShopEntriesFor(result.LobbyPurchaseType, result.LobbyPurchaseCategory)
+        if result.LobbyPurchaseItem ~= "None" and lobbyItemMap[result.LobbyPurchaseItem] == nil then
+            return false, "LobbyPurchaseItem is absent from the local non-Robux shop catalog"
+        end
+        local partnerChoices = availableLobbyPartnerChoices()
+        local partnerValid = false
+        for _, value in ipairs(partnerChoices) do
+            if value == result.LobbyPartnerSelection then partnerValid = true break end
+        end
+        if not partnerValid then return false, "LobbyPartnerSelection is not currently owned/available" end
+        return true
+    end
+
     if type(data) ~= "table" then return nil, "config payload is not an object" end
     for key in pairs(data) do
-        if type(key) ~= "string" or not CONFIG_ALLOWED[key] then return nil, "unknown config field: " .. tostring(key) end
+        if type(key) ~= "string" or not state.config.CONFIG_ALLOWED[key] then return nil, "unknown config field: " .. tostring(key) end
     end
     local result = cloneConfigValue(CFG_DEFAULTS)
     for key, value in pairs(data) do
-        local default = CFG_DEFAULTS[key]
-        if type(default) == "boolean" then
-            if type(value) ~= "boolean" then return nil, "invalid boolean field: " .. key end
-            result[key] = value
-        elseif type(default) == "number" then
-            local range = CONFIG_RANGES[key]
-            if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge or not range or value < range[1] or value > range[2] then
-                return nil, "invalid numeric field: " .. key
-            end
-            if (key == "FallbackAfterWave" or key == "UniverseLevelTarget" or key == "AnalysisTargetLevel") and value ~= math.floor(value) then
-                return nil, "numeric field must be an integer: " .. key
-            end
-            result[key] = value
-        elseif type(default) == "string" then
-            if type(value) ~= "string" or #value > 160 then return nil, "invalid string field: " .. key end
-            if key == "FlightMode" and value ~= "Map route" and value ~= "Enemy orbit" and value ~= "Overhead orbit" then return nil, "unsupported FlightMode" end
-            if key == "ShopItem" and value ~= "None" then
-                local _, map = shopChoices()
-                if map[value] == nil then return nil, "shop item is absent from the local ShopModule" end
-            end
-            if key == "GunRemoteName" and value ~= "FireGun" then return nil, "unsupported GunRemoteName" end
-            if key == "GunSelection" and not validGunSelection(value) then return nil, "unsupported GunSelection" end
-            result[key] = value
-        elseif type(default) == "table" then
-            if type(value) ~= "table" then return nil, "invalid table field: " .. key end
-            if key == "Priority" then
-                if #value > 50 then return nil, "Priority list is too long" end
-                local copy, count = {}, 0
-                for index, item in pairs(value) do
-                    if type(index) ~= "number" or index < 1 or index ~= math.floor(index) or type(item) ~= "string" or #item > 100 then
-                        return nil, "invalid Priority list entry"
-                    end
-                    copy[index] = item
-                    count = count + 1
-                end
-                if count ~= #value then return nil, "Priority list has gaps" end
-                result[key] = copy
-            elseif key == "Heavy" then
-                local copy, count = {}, 0
-                for mapKey, interval in pairs(value) do
-                    if type(mapKey) ~= "string" or #mapKey > 100 or type(interval) ~= "number"
-                        or interval ~= interval or math.abs(interval) == math.huge or interval < 0 or interval > 120 then
-                        return nil, "invalid ability cooldown map"
-                    end
-                    count = count + 1
-                    if count > 100 then return nil, "ability cooldown map is too large" end
-                    copy[mapKey] = interval
-                end
-                result[key] = copy
-            else
-                local copy, count = {}, 0
-                for mapKey, enabled in pairs(value) do
-                    if type(mapKey) ~= "string" or #mapKey > 100 or type(enabled) ~= "boolean" then
-                        return nil, "invalid boolean map: " .. key
-                    end
-                    count = count + 1
-                    if count > 100 then return nil, "boolean map is too large: " .. key end
-                    copy[mapKey] = enabled
-                end
-                result[key] = copy
-            end
-        else
-            return nil, "unsupported config field type: " .. key
-        end
+        local valid, reason = validateValue(key, value, result)
+        if not valid then return nil, reason end
     end
+    local valid, reason = validateSelections(result)
+    if not valid then return nil, reason end
     return result
 end
 
-local function saveConfig(rawName)
+state.config.saveConfig = function(rawName)
     if type(writefile) ~= "function" then return false, "executor writefile API unavailable" end
-    local name = sanitizeConfigName(rawName)
+    local name = state.config.sanitizeConfigName(rawName)
     if not name then return false, "name must use letters, numbers, _ or - (max 32 chars); None is reserved" end
-    local ready, reason = ensureConfigDirectory()
+    local ready, reason = state.config.ensureConfigDirectory()
     if not ready then return false, reason end
     local ok, encoded = pcall(function()
-        return HttpService:JSONEncode({ schema = 1, config = snapshotConfig() })
+        return HttpService:JSONEncode({ schema = 1, config = state.config.snapshotConfig() })
     end)
     if not ok then return false, "JSON encode failed: " .. tostring(encoded) end
-    local wrote, writeError = pcall(writefile, configPath(name), encoded)
+    local wrote, writeError = pcall(writefile, state.config.configPath(name), encoded)
     if not wrote then return false, "writefile failed: " .. tostring(writeError) end
     return true, name
 end
 
-local function loadConfig(rawName)
+state.config.loadConfig = function(rawName)
     if type(readfile) ~= "function" then return false, "executor readfile API unavailable" end
-    local name = sanitizeConfigName(rawName)
+    local name = state.config.sanitizeConfigName(rawName)
     if not name then return false, "select a valid saved config first" end
-    local ok, text = pcall(readfile, configPath(name))
+    local ok, text = pcall(readfile, state.config.configPath(name))
     if not ok or type(text) ~= "string" then return false, "config file could not be read" end
     local decodedOk, payload = pcall(function() return HttpService:JSONDecode(text) end)
     if not decodedOk or type(payload) ~= "table" or payload.schema ~= 1 then return false, "invalid JSON or unsupported config schema" end
-    local values, reason = validateConfigData(payload.config)
+    local values, reason = state.config.validateConfigData(payload.config)
     if not values then return false, reason end
-    for _, key in ipairs(CONFIG_KEYS) do CFG[key] = cloneConfigValue(values[key]) end
+    for _, key in ipairs(state.config.CONFIG_KEYS) do CFG[key] = cloneConfigValue(values[key]) end
     _G.TCU_AUTO_CFG = CFG
     persistGunSelection(CFG.GunSelection)
     voteSession = nil
@@ -3079,22 +4230,23 @@ local function loadConfig(rawName)
     routeCache = { root = nil, charRoot = nil, points = nil, at = 0, baseY = nil }
     moveTarget = nil
     table.clear(autoShopAttempted)
+    resetLobbyShopPurchaseState()
     if not CFG.NoclipOrbit then restoreOrbitNoclip() end
     state.note = "config loaded: " .. name
     return true, name
 end
 
-local function deleteConfig(rawName)
+state.config.deleteConfig = function(rawName)
     if type(delfile) ~= "function" then return false, "executor delfile API unavailable" end
-    local name = sanitizeConfigName(rawName)
+    local name = state.config.sanitizeConfigName(rawName)
     if not name then return false, "select a valid saved config first" end
-    local ok, err = pcall(delfile, configPath(name))
+    local ok, err = pcall(delfile, state.config.configPath(name))
     if not ok then return false, "delfile failed: " .. tostring(err) end
     return true, name
 end
 
-local function applyDefaults()
-    for _, key in ipairs(CONFIG_KEYS) do CFG[key] = cloneConfigValue(CFG_DEFAULTS[key]) end
+state.config.applyDefaults = function()
+    for _, key in ipairs(state.config.CONFIG_KEYS) do CFG[key] = cloneConfigValue(CFG_DEFAULTS[key]) end
     _G.TCU_AUTO_CFG = CFG
     persistGunSelection(CFG.GunSelection)
     voteSession = nil
@@ -3102,16 +4254,21 @@ local function applyDefaults()
     routeCache = { root = nil, charRoot = nil, points = nil, at = 0, baseY = nil }
     moveTarget = nil
     table.clear(autoShopAttempted)
+    resetLobbyShopPurchaseState()
+    resetLobbyPartnerEquipState()
     if not CFG.NoclipOrbit then restoreOrbitNoclip() end
     state.note = "configuration defaults restored"
 end
 
-local function refreshProfileDropdown(force)
-    local names, err = refreshConfigNames(force)
+AstraUI.refreshProfileDropdown = function(force)
+    local names, err = state.config.refreshConfigNames(force)
     refreshDropdown("profile", names)
-    if err and configStatusLabel then configStatusLabel.Text = "Config file list unavailable: " .. err end
+    if err and state.config.configStatusLabel then state.config.configStatusLabel.Text = "Config file list unavailable: " .. err end
 end
 
+-- Keep the UI's construction locals inside a separate function; the main chunk
+-- otherwise reaches Luau's 200-register limit before creating the first tab.
+AstraUI.Build = function()
 local overview = ui:CreateTab("Overview", "◈")
 local sessionSection = overview:CreateSection("Current run", 1)
 local statusLabel = sessionSection:AddLabel("Starting…")
@@ -3134,6 +4291,7 @@ pauseButton = actions:AddButton(state.paused and "Resume automation" or "Pause a
         moveTarget = nil
         routeCache = { root = nil, charRoot = nil, points = nil, at = 0, baseY = nil }
         state.note = "resumed; reacquiring character, target and partner state"
+        if state.solveClickQTE then state.solveClickQTE(LP.PlayerGui:FindFirstChild("ClickQTEGui")) end
     end
     pauseButton.Button.Text = state.paused and "Resume automation" or "Pause automation"
     ui:Notify("TCU Auto", state.paused and "Automation paused." or "Automation resumed.", 2)
@@ -3169,7 +4327,7 @@ bindToggle(partnerSection, "Spawn selected partner in match", "SpawnPartner")
 bindToggle(partnerSection, "Buy Playable Protocol (50 UP reserve)", "BuyProtocol")
 bindToggle(partnerSection, "Upgrade technology", "UpgradeTech")
 bindToggle(partnerSection, "Auto-equip playable", "AutoEquip")
-partnerSection:AddLabel("The partner dropdown controls in-match spawning only. Local client sources expose no lobby equip remote for non-playable characters.")
+partnerSection:AddLabel("This partner dropdown controls in-match spawning only; lobby equipment is configured separately in Lobby store.")
 partnerSection:AddLabel("Buy Protocol = Playable Protocol (50 UniversePiece); no Playable Transmitter entry was found in the local shop catalog.")
 
 local gunSection = autoFarm:CreateSection("Gun farm", 1)
@@ -3203,7 +4361,37 @@ bindDropdown(matchShopSection, "shopItem", "Match upgrade", shopChoices(), CFG.S
 end)
 matchShopSection:AddLabel("Uses the in-match ShopModule upgrade catalog and PurchaseItem only while Workspace.ShopActive is true.")
 local lobbyShopSection = autoFarm:CreateSection("Lobby store (separate)", 2)
-lobbyShopSection:AddLabel("Partner/character purchases use CharacterShopPurchase; equipment and materials use separate lobby-shop paths. This hub does not auto-buy there yet.")
+bindToggle(lobbyShopSection, "Auto-buy selected lobby item (off by default)", "AutoLobbyPurchase")
+bindDropdown(lobbyShopSection, "lobbyShopType", "Lobby item type", { "None", "Character", "Equipment", "Material" }, CFG.LobbyPurchaseType, function(value)
+    CFG.LobbyPurchaseType = value
+    CFG.LobbyPurchaseCategory = "None"
+    CFG.LobbyPurchaseItem = "None"
+    resetLobbyShopPurchaseState()
+    refreshDropdown("lobbyShopCategory", lobbyShopCategories(value))
+    local choices = lobbyShopEntriesFor(value, "None")
+    refreshDropdown("lobbyShopItem", choices)
+    state.note = "lobby store type: " .. tostring(value)
+end)
+bindDropdown(lobbyShopSection, "lobbyShopCategory", "Lobby category", lobbyShopCategories(CFG.LobbyPurchaseType), CFG.LobbyPurchaseCategory, function(value)
+    CFG.LobbyPurchaseCategory = value
+    CFG.LobbyPurchaseItem = "None"
+    resetLobbyShopPurchaseState()
+    local choices = lobbyShopEntriesFor(CFG.LobbyPurchaseType, value)
+    refreshDropdown("lobbyShopItem", choices)
+end)
+bindDropdown(lobbyShopSection, "lobbyShopItem", "Lobby item", lobbyShopEntriesFor(CFG.LobbyPurchaseType, CFG.LobbyPurchaseCategory), CFG.LobbyPurchaseItem, function(value)
+    CFG.LobbyPurchaseItem = value
+    resetLobbyShopPurchaseState()
+    state.note = "lobby item selected: " .. tostring(value)
+end)
+lobbyShopSection:AddLabel("Only catalogued non-Robux items are selectable. Enabling sends one request for the exact selection; materials require a visible inventory increase to confirm.")
+bindToggle(lobbyShopSection, "Auto-equip selected lobby partner (off by default)", "AutoLobbyPartnerEquip")
+bindDropdown(lobbyShopSection, "lobbyPartner", "Owned lobby partner", availableLobbyPartnerChoices(), CFG.LobbyPartnerSelection, function(value)
+    CFG.LobbyPartnerSelection = value
+    resetLobbyPartnerEquipState()
+    state.note = "lobby partner selection: " .. tostring(value)
+end)
+lobbyShopSection:AddLabel("Uses the locally observed InventorySelect CharacterSelect event only for an owned BoolValue; confirmation waits for its Selected attribute.")
 
 local optionalSection = autoFarm:CreateSection("Universe progression (off by default)", 2)
 local universeTitle = optionalSection:AddLabel("UNIVERSE LEVEL — PRESTIGE / RESET-LIKE; OFF BY DEFAULT")
@@ -3230,8 +4418,9 @@ bindSlider(combatSection, "Flamethrower radius", "FlameOrbitRadius", 15, 300, 5)
 bindSlider(combatSection, "Flamethrower height", "FlameOrbitHeight", 0, 40, 1)
 bindToggle(combatSection, "Noclip during enemy/overhead orbit", "NoclipOrbit")
 bindToggle(combatSection, "Adaptive orbit by target size", "AdaptiveOrbit")
-bindToggle(combatSection, "Use abilities", "Abilities")
+bindToggle(combatSection, "Use abilities (Skillset keys)", "Abilities")
 bindToggle(combatSection, "Click combo", "Click")
+bindToggle(combatSection, "Auto-solve Click QTE", "AutoEventQTE")
 bindToggle(combatSection, "Lock camera", "LockCamera")
 bindToggle(combatSection, "AFK check", "AFK")
 bindSlider(combatSection, "Orbit speed", "OrbitSpeed", 0.10, 2.00, 0.05)
@@ -3248,16 +4437,16 @@ bindToggle(combatSection, "Debug logging", "Debug")
 
 local configsTab = ui:CreateTab("Configs", "⚙")
 local configSection = configsTab:CreateSection("Profiles", 1)
-configNameBox = configSection:AddTextbox("Config name", "letters, numbers, _ or -", function(value)
-    local safeName = sanitizeConfigName(value)
+state.config.configNameBox = configSection:AddTextbox("Config name", "letters, numbers, _ or -", function(value)
+    local safeName = state.config.sanitizeConfigName(value)
     if safeName then selectedConfigName = safeName end
 end)
-local initialConfigNames, initialConfigError = refreshConfigNames(true)
+local initialConfigNames, initialConfigError = state.config.refreshConfigNames(true)
 bindDropdown(configSection, "profile", "Saved config", initialConfigNames, selectedConfigName, function(value)
     selectedConfigName = value
-    if value ~= "None" then configNameBox.Set(value) end
+    if value ~= "None" then state.config.configNameBox.Set(value) end
 end)
-configStatusLabel = configSection:AddLabel(initialConfigError and ("Config files unavailable: " .. initialConfigError) or "Ready.")
+state.config.configStatusLabel = configSection:AddLabel(initialConfigError and ("Config files unavailable: " .. initialConfigError) or "Ready.")
 local function syncConfigControls()
     for key, control in pairs(toggleControls) do
         local desired = CFG[key] == true
@@ -3274,50 +4463,54 @@ local function syncConfigControls()
     refreshDropdown("flight", { "Map route", "Enemy orbit", "Overhead orbit" })
     refreshDropdown("analysisCategory", availableAnalysisCategories())
     refreshDropdown("shopItem", shopChoices())
-    refreshDropdown("profile", refreshConfigNames(true))
+    refreshDropdown("lobbyShopType", { "None", "Character", "Equipment", "Material" })
+    refreshDropdown("lobbyShopCategory", lobbyShopCategories(CFG.LobbyPurchaseType))
+    refreshDropdown("lobbyShopItem", lobbyShopEntriesFor(CFG.LobbyPurchaseType, CFG.LobbyPurchaseCategory))
+    refreshDropdown("lobbyPartner", availableLobbyPartnerChoices())
+    refreshDropdown("profile", state.config.refreshConfigNames(true))
 end
 configSection:AddButton("Save current config", function()
-    local ok, result = saveConfig(configNameBox.Get())
+    local ok, result = state.config.saveConfig(state.config.configNameBox.Get())
     if ok then
         selectedConfigName = result
-        configNameBox.Set(result)
-        refreshProfileDropdown(true)
-        configStatusLabel.Text = "Saved: " .. result
+        state.config.configNameBox.Set(result)
+        AstraUI.refreshProfileDropdown(true)
+        state.config.configStatusLabel.Text = "Saved: " .. result
     else
-        configStatusLabel.Text = "Save failed: " .. tostring(result)
+        state.config.configStatusLabel.Text = "Save failed: " .. tostring(result)
     end
 end)
 configSection:AddButton("Load selected config", function()
-    local ok, result = loadConfig(configNameBox.Get() ~= "" and configNameBox.Get() or selectedConfigName)
+    local ok, result = state.config.loadConfig(state.config.configNameBox.Get() ~= "" and state.config.configNameBox.Get() or selectedConfigName)
     if ok then
         selectedConfigName = result
-        configNameBox.Set(result)
+        state.config.configNameBox.Set(result)
         syncConfigControls()
-        configStatusLabel.Text = "Loaded: " .. result
+        state.config.configStatusLabel.Text = "Loaded: " .. result
     else
-        configStatusLabel.Text = "Load failed: " .. tostring(result)
+        state.config.configStatusLabel.Text = "Load failed: " .. tostring(result)
     end
 end)
 configSection:AddButton("Delete selected config", function()
-    local ok, result = deleteConfig(configNameBox.Get() ~= "" and configNameBox.Get() or selectedConfigName)
+    local ok, result = state.config.deleteConfig(state.config.configNameBox.Get() ~= "" and state.config.configNameBox.Get() or selectedConfigName)
     if ok then
         selectedConfigName = "None"
-        configNameBox.Set("")
-        refreshProfileDropdown(true)
-        configStatusLabel.Text = "Deleted: " .. result
+        state.config.configNameBox.Set("")
+        AstraUI.refreshProfileDropdown(true)
+        state.config.configStatusLabel.Text = "Deleted: " .. result
     else
-        configStatusLabel.Text = "Delete failed: " .. tostring(result)
+        state.config.configStatusLabel.Text = "Delete failed: " .. tostring(result)
     end
 end)
 local configActions = configsTab:CreateSection("Defaults & storage", 2)
 configActions:AddButton("Restore defaults", function()
-    applyDefaults()
+    state.config.applyDefaults()
     selectedConfigName = "None"
-    configNameBox.Set("")
+    state.config.configNameBox.Set("")
     syncConfigControls()
-    configStatusLabel.Text = "All configurable fields restored."
+    state.config.configStatusLabel.Text = "All configurable fields restored."
 end)
-configActions:AddButton("Refresh config list", function() refreshProfileDropdown(true) end)
+configActions:AddButton("Refresh config list", function() AstraUI.refreshProfileDropdown(true) end)
 configActions:AddLabel("Profiles use JSON schema 1 and an explicit field allowlist. Save/load needs executor file APIs; missing APIs report an error. Names are sanitized; unknown fields and invalid types/ranges are rejected.")
 configActions:AddLabel("Close hides the panel. K toggles it. Stop ends this hub run.")
 
@@ -3335,11 +4528,16 @@ CONNS[#CONNS + 1] = task.spawn(function()
             refreshDropdown("flight", { "Map route", "Enemy orbit", "Overhead orbit" })
             refreshDropdown("analysisCategory", availableAnalysisCategories())
             refreshDropdown("shopItem", shopChoices())
-            refreshProfileDropdown(false)
+            refreshDropdown("lobbyShopType", { "None", "Character", "Equipment", "Material" })
+            refreshDropdown("lobbyShopCategory", lobbyShopCategories(CFG.LobbyPurchaseType))
+            refreshDropdown("lobbyShopItem", lobbyShopEntriesFor(CFG.LobbyPurchaseType, CFG.LobbyPurchaseCategory))
+            refreshDropdown("lobbyPartner", availableLobbyPartnerChoices())
+            AstraUI.refreshProfileDropdown(false)
             statusLabel.Text = string.format(
-                "PHASE  %s%s\nPLAYABLE  %s\nWEAPON  %s\nTARGET  %s  ·  %d studs\nMOVE  %s\nSTATUS  %s",
+                "PHASE  %s%s\nPLAYABLE  %s\nPROTOCOL  %s\nWEAPON  %s\nTARGET  %s  ·  %d studs\nMOVE  %s\nSTATUS  %s",
                 tostring(state.phase), state.paused and "  [PAUSED]" or "",
-                tostring(currentPlayable() or "-"), tostring(CFG.GunSelection or AUTO_GUN),
+                tostring(currentPlayable() or "-"), tostring(state.protocolStatus),
+                tostring(CFG.GunSelection or AUTO_GUN),
                 tostring(state.targetName), math.floor(tonumber(state.enemyDist) or 0),
                 tostring(state.movement),
                 tostring(state.note ~= "" and state.note or "ready"))
@@ -3359,6 +4557,74 @@ CONNS[#CONNS + 1] = task.spawn(function()
         if not ok then log("UI refresh error:", err) end
     end
 end)
+end
+AstraUI.Build()
+
+-- The dump shows this exact ScreenGui and 120x120 circle buttons for the generic click QTE.
+-- This only automates that visible UI; it does not invoke/replace QTEFunction or any remote.
+state.solveClickQTE = function(gui)
+    if not gui or gui.Name ~= "ClickQTEGui" or not running() or not CFG.AutoEventQTE then return false end
+    if state.activeQTE == gui then return true end
+    state.activeQTE = gui
+    task.spawn(function()
+        local wasVisible = ui and ui._main and ui._main.Visible == true
+        if wasVisible then pcall(function() ui:SetVisible(false) end) end
+        local seen = {}
+        local clickedCount = 0
+        local failure = nil
+        local started = os.clock()
+        local ok, err = pcall(function()
+            while running() and CFG.AutoEventQTE and gui.Parent and os.clock() - started < 45 do
+                local panel = gui:FindFirstChildWhichIsA("TextButton")
+                if panel then
+                    for _, circle in ipairs(panel:GetChildren()) do
+                        if circle:IsA("TextButton") then
+                            local size = circle.Size
+                            local anchor = circle.AnchorPoint
+                            if size.X.Scale == 0 and size.X.Offset == 120
+                                and size.Y.Scale == 0 and size.Y.Offset == 120
+                                and anchor.X == 0.5 and anchor.Y == 0.5
+                                and circle:FindFirstChildOfClass("UIStroke") and not seen[circle] then
+                                task.wait(0.03) -- let the game's MouseButton1Down handler attach
+                                if circle.Parent == panel and circle.Visible and gui.Parent and running() then
+                                    local position = circle.AbsolutePosition + circle.AbsoluteSize * 0.5
+                                    local sent, reason = state.sendQTEClick(position)
+                                    if sent then
+                                        seen[circle] = true
+                                        clickedCount += 1
+                                    else
+                                        failure = reason
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if failure then break end
+                task.wait(0.05)
+            end
+        end)
+        if wasVisible and ui and not cleanupDone then pcall(function() ui:SetVisible(true) end) end
+        if state.activeQTE == gui then state.activeQTE = nil end
+        if not ok then
+            state.note = "Click QTE helper error: " .. tostring(err)
+            log("Click QTE helper error:", err)
+        elseif failure then
+            state.note = "Click QTE input unavailable: " .. tostring(failure)
+            log("Click QTE input unavailable:", failure)
+        elseif clickedCount > 0 then
+            state.note = "Click QTE circles clicked: " .. tostring(clickedCount)
+            log("Click QTE circles clicked:", clickedCount)
+        end
+    end)
+    return true
+end
+
+CONNS[#CONNS + 1] = LP.PlayerGui.ChildAdded:Connect(function(child)
+    if child.Name == "ClickQTEGui" then state.solveClickQTE(child) end
+end)
+state.solveClickQTE(LP.PlayerGui:FindFirstChild("ClickQTEGui"))
 
 task.spawn(function()
     while alive() do task.wait(1) end
@@ -3367,4 +4633,4 @@ task.spawn(function()
 end)
 
 log("loaded | mode:", CFG.Mode, "| priority:", table.concat(CFG.Priority, " > "))
-state.note = "running"
+state.note = state.paused and "Automation paused by default; click Resume automation to start" or "running"
